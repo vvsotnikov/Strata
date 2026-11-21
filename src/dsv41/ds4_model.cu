@@ -3409,7 +3409,7 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
-            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) || !hmap(d.hand, bounce_bytes(), err) || !hmap(d.hand_flag, 32, err) ||
+            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) || !window_handoff(d, err) || !hmap(d.hand_flag, 32, err) ||
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
@@ -13705,18 +13705,48 @@ struct Model::Impl {
         return true;
     }
 
-    // the hand-off between groups: h | pre | topk | cand of device d <-> the host-mapped buffer
-    Xfer hand_xfer(uint8_t* host, Dev& d, int T, bool put) const {
+    bool window_handoff(Dev& producer, std::string& err) {
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+        // The decode window's single consumer can read a buffer on its own device. Keep the existing
+        // host-mapped publication flag and the same transfer kernel, which fences before publishing it.
+        const size_t next = (size_t) producer.grp + 1;
+        if (ds4_dbg("DS4_P2P_HANDOFF") && par && producer.mi == 0 && next < groups.size() &&
+            groups[next].mem.size() == 1) {
+            Dev& consumer = devs[(size_t) groups[next].mem[0]];
+            int accessible = 0;
+            CK(cudaSetDevice(producer.id));
+            if (cudaDeviceCanAccessPeer(&accessible, producer.id, consumer.id) == cudaSuccess && accessible) {
+                const cudaError_t peer = cudaDeviceEnablePeerAccess(consumer.id, 0);
+                if (peer == cudaSuccess || peer == cudaErrorPeerAccessAlreadyEnabled) {
+                    if (peer != cudaSuccess) cudaGetLastError();
+                    std::string allocation_error;
+                    const bool allocated = dalloc(consumer, producer.hand, bounce_bytes(), allocation_error);
+                    CK(cudaSetDevice(producer.id));
+                    if (allocated) {
+                        std::fprintf(stderr, "ds4: peer decode handoff CUDA%d -> CUDA%d\n", producer.id, consumer.id);
+                        return true;
+                    }
+                    if (peer == cudaSuccess) cudaDeviceDisablePeerAccess(consumer.id);
+                }
+            }
+            cudaGetLastError();
+        }
+#endif
+        return hmap(producer.hand, bounce_bytes(), err);
+    }
+
+    // The hand-off carries h | pre | topk | cand through a host-mapped or peer device buffer.
+    Xfer hand_xfer(uint8_t* buffer, Dev& d, int T, bool put) const {
         const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                      nc = (size_t) T * cand_stride() * 4;
         void* dv[4] = {d.h, d.pre, d.topk, d.cand};
-        uint8_t* hv[4] = {host, host + nh, host + nh + np, host + nh + np + nk};
+        uint8_t* hand[4] = {buffer, buffer + nh, buffer + nh + np, buffer + nh + np + nk};
         const size_t nb[4] = {nh, np, nk, nc};
         Xfer x;
         x.n = 4;
         for (int i = 0; i < 4; ++i) {
-            x.src[i] = put ? (const void*) dv[i] : (const void*) hv[i];
-            x.dst[i] = put ? (void*) hv[i] : dv[i];
+            x.src[i] = put ? (const void*) dv[i] : (const void*) hand[i];
+            x.dst[i] = put ? (void*) hand[i] : dv[i];
             x.bytes[i] = nb[i];
         }
         return x;
