@@ -1090,7 +1090,7 @@ struct Model::Impl {
     static constexpr int kMaxChunk = 4 * kVlRows;
     std::vector<std::unique_ptr<Chunk>> chunks;   // per device
     size_t eg_cap = kWin;             // tokens h_eg holds
-    int tap_cap = kWin;               // rows h_taps holds (a chunk seeds the drafter with its last 128)
+    int tap_cap = kWin;               // rows the taps hold (a chunk seeds the drafter with its last 128)
     static constexpr int kYocoMin = 1024;   // a long prompt's skip (forward_chunks): the fewest rows worth skipping
     bool logits_all = false;          // the last feed was a chunk with logits for every row (chunk_logits)
     std::vector<float> chunk_logits;
@@ -1183,7 +1183,8 @@ struct Model::Impl {
     unsigned mk_seq = 0;
     int d_dev = 0;                    // the drafter's first block's device
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
-    float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps
+    float* h_taps = nullptr;          // pinned [rows][targets][dim] for cross-device taps and diagnostics
+    float* d_taps = nullptr;          // same layout, on the drafter's device when every tap is on its stream
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
@@ -3367,6 +3368,15 @@ struct Model::Impl {
                 }
             }
 
+        bool keep_device_taps = false;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__HIP__) && !defined(STRATA_METAL)
+        if (const char* mode = std::getenv("DS4_DEVICE_TAPS"); g.n_mtp > 0 && mode && std::atoi(mode) != 0) {
+            keep_device_taps = !g.d_targets.empty() &&
+                               std::all_of(g.d_targets.begin(), g.d_targets.end(), [&](int il) {
+                                   return il >= 0 && il < g.nl && L[(size_t) il].dev == d_dev;
+                               });
+        }
+#endif
         // per device: the scratch, the caches, the dense weights
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
@@ -3413,7 +3423,7 @@ struct Model::Impl {
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
-            if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
+            if (g.n_mtp > 0 && !keep_device_taps && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
@@ -3474,10 +3484,17 @@ struct Model::Impl {
                 return false;
         }
         if (g.n_mtp > 0) {
-            if (!halloc(h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
-            CK(cudaSetDevice(devs[(size_t) d_dev].id));
-            CK(cudaEventCreateWithFlags(&ev_seed, cudaEventDisableTiming));
-            CK(cudaEventRecord(ev_seed, devs[(size_t) d_dev].st));
+            Dev& d = devs[(size_t) d_dev];
+            const size_t taps_size = (size_t) tap_cap * g.d_targets.size() * g.dim;
+            if (keep_device_taps && !dalloc(d, d_taps, taps_size, err)) return false;
+            if ((d_taps == nullptr || dump_d != nullptr) && !halloc(h_taps, taps_size, err)) return false;
+            if (d_taps != nullptr) {
+                std::fprintf(stderr, "ds4: DSpark taps stay on CUDA%d\n", d.id);
+            } else {
+                CK(cudaSetDevice(d.id));
+                CK(cudaEventCreateWithFlags(&ev_seed, cudaEventDisableTiming));
+                CK(cudaEventRecord(ev_seed, d.st));
+            }
         }
         // the dense weights, each device's layers by a thread of its own
         {
@@ -10942,24 +10959,33 @@ struct Model::Impl {
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         const int nt = (int) g.d_targets.size(), D = g.dim, HD = g.hd;
+        const size_t stride = (size_t) nt * D;
         if (dump_d != nullptr) {   // DS4_DSPARK_DUMP: 'S', the first position, the rows, then the taps
             for (Dev& e : devs) {
                 cudaSetDevice(e.id);
                 CK(cudaStreamSynchronize(e.st));
             }
             cudaSetDevice(d.id);
+            const size_t offset = (size_t) row0 * stride;
+            if (d_taps != nullptr)
+                CK(cudaMemcpy(h_taps + offset, d_taps + offset, (size_t) n * stride * sizeof(float), cudaMemcpyDeviceToHost));
             const int64_t hdr[4] = {'S', p0, n, (int64_t) nt * D};
             std::fwrite(hdr, 8, 4, dump_d);
-            std::fwrite(h_taps + (size_t) row0 * nt * D, 4, (size_t) n * nt * D, dump_d);
+            std::fwrite(h_taps + offset, 4, (size_t) n * stride, dump_d);
             std::fflush(dump_d);
         }
         for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
             const int na = std::min(kWin, n - a);
-            CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
-                               cudaMemcpyHostToDevice, d.st));
-            if (!mv(d, {job(d_main_proj, d.xe, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
+            const size_t offset = (size_t) (row0 + a) * stride;
+            const float* inputs = d.xe;
+            if (d_taps != nullptr) {
+                inputs = d_taps + offset;
+            } else {
+                CK(cudaMemcpyAsync(d.xe, h_taps + offset, (size_t) na * stride * sizeof(float), cudaMemcpyHostToDevice, d.st));
+            }
+            if (!mv(d, {job(d_main_proj, inputs, d.ed + (size_t) a * D, na, stride, D)}, err)) return false;
         }
-        CK(cudaEventRecord(ev_seed, d.st));
+        if (ev_seed != nullptr) CK(cudaEventRecord(ev_seed, d.st));
         Finish fm;
         fm.w = d_main_norm;
         fm.eps = g.eps;
@@ -12170,15 +12196,8 @@ struct Model::Impl {
                         CK(cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyHostToDevice, s));
                 }
                 if (last_k && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
-                    const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
-                    if (it != g.d_targets.end()) {
-                        const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
-                        const int nr = std::min(T, tap_cap);
-                        hc_mean(c.h + (size_t) (T - nr) * H * D, nr, H, D, d.tap, D, s);
-                        CK(cudaStreamWaitEvent(s, ev_seed, 0));
-                        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
-                                             (size_t) nr, cudaMemcpyDeviceToHost, s));
-                    }
+                    const int nr = std::min(T, tap_cap);
+                    if (!tap(d, il, c.h + (size_t) (T - nr) * H * D, nr, err)) return false;
                 }
                 const bool kvo = run.kv_only(k, il);
                 if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
@@ -12391,15 +12410,8 @@ struct Model::Impl {
                     set_flag(sr.x_ack + ((size_t) slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
                 }
                 if (last_k && mi == 0 && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
-                    const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
-                    if (it != g.d_targets.end()) {
-                        const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
-                        const int nr = std::min(T, tap_cap);
-                        hc_mean(c.h + (size_t) (T - nr) * H * D, nr, H, D, d.tap, D, s);
-                        CK(cudaStreamWaitEvent(s, ev_seed, 0));
-                        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
-                                             (size_t) nr, cudaMemcpyDeviceToHost, s));
-                    }
+                    const int nr = std::min(T, tap_cap);
+                    if (!tap(d, il, c.h + (size_t) (T - nr) * H * D, nr, err)) return false;
                 }
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
@@ -13524,15 +13536,18 @@ struct Model::Impl {
         return head_share(d, d.mi, d.x, n_logits, err);
     }
 
-    // the DSpark drafter's taps: the streams' mean entering target layer il, on device d (after the last seeding read
-    // h_taps)
-    bool tap(Dev& d, int il, int T, std::string& err) {
+    // The streams' mean entering target layer il. With local taps all writes and seeding reads use the same stream.
+    bool tap(Dev& d, int il, const float* h, int T, std::string& err) {
         const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
         if (g.n_mtp == 0 || it == g.d_targets.end()) return true;
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
         cudaSetDevice(d.id);
-        hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
+        if (d_taps != nullptr) {
+            hc_mean(h, T, g.hc, D, d_taps + j * D, (long long) nt * D, d.st);
+            return true;
+        }
+        hc_mean(h, T, g.hc, D, d.tap, D, d.st);
         CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
         CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
                              cudaMemcpyDeviceToHost, d.st));
@@ -13664,7 +13679,8 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
             }
-            if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
+            Dev& stage_dev = devs[(size_t) l.dev];
+            if (!tap(stage_dev, il, stage_dev.h, T, err)) return false;
             if (il == 0 && ds4_dbg("DS4_DBG_EMB")) dbg_h("after tap", devs[(size_t) l.dev], T);
             if (!layer(l, 0, p0, T, wplan, err)) return false;
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
@@ -13809,7 +13825,7 @@ struct Model::Impl {
                 }
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
-            if (mi == 0 && !tap(d, il, T, err)) return false;
+            if (mi == 0 && !tap(d, il, d.h, T, err)) return false;
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
