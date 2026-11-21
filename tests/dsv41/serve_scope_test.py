@@ -436,6 +436,26 @@ class ParallelScopes(Scopes):
         limits = [int(line.split()[-1]) for line in e.log if line.startswith("fake prompt chunk limit ")]
         self.assertEqual(limits, [32, 0] * 4)
 
+    def test_a_request_that_keeps_nothing_read_in_mixed_pieces_leaves_nothing(self):
+        e = self.engine({"DS4_FAKE_PROMPT_CHUNK": "128", "DS4_FAKE_STEP_DELAY_MS": "5",
+                         "STRATA_DS4_MIXED_PREFILL_CHUNK": "32", "STRATA_DS4_READ_PIECES": "0",
+                         "STRATA_DS4_READ_ROUNDS": "1"})
+        stream = e.send(prompt(72, 80), "aaaa", answer=256)
+        while not e.q.get(timeout=30).startswith(f"T {stream} "):
+            pass
+        ids = prompt(73, 246)
+        ingest = e.send(ids, "bbbb", " keep=0")
+        completed = {}
+        while len(completed) < 2:
+            fields = e.q.get(timeout=30).split()
+            if fields[0] == "DONE":
+                completed[int(fields[1])] = int(fields[9])
+        self.assertEqual(completed, {stream: 0, ingest: 0})
+        e.log.seek(0)
+        self.assertIn("fake prompt chunk limit 32\n", e.log.readlines())   # (it was read in mixed pieces)
+        self.assertEqual(e.gen(ids, "bbbb"), 0)                             # nothing of it was kept
+        self.assertEqual(e.gen(ids, "bbbb"), len(ids) - 1)                  # the scope's own request keeps as before
+
     def test_a_scope_s_conversation_survives_another_scope_taking_its_place(self):
         e = self.engine()
         mine = [prompt(40 + i, 2000) for i in range(4)]
