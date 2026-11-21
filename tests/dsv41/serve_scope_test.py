@@ -51,7 +51,7 @@ class Engine:
             if line.startswith("READY"):
                 break
 
-    def send(self, ids, scope=None, keys="", pictures=None):
+    def send(self, ids, scope=None, keys="", pictures=None, answer=ANSWER):
         """The request's line written; -> its rid (None with one conversation)."""
         rid = None
         if self.parallel:
@@ -60,7 +60,7 @@ class Engine:
             keys += f" rid={rid}"
         if scope is not None:
             keys += f" scope={scope}"
-        head = f"GENI {ANSWER}{keys} {pictures}" if pictures else f"GEN {ANSWER}{keys}"
+        head = f"GENI {answer}{keys} {pictures}" if pictures else f"GEN {answer}{keys}"
         self.p.stdin.write(f"{head} {','.join(map(str, ids))}\n")
         self.p.stdin.flush()
         return rid
@@ -315,6 +315,35 @@ class Scopes(unittest.TestCase):
 
 class ParallelScopes(Scopes):
     parallel = 4
+
+    def test_mixed_prefill_yields_to_a_streaming_answer(self):
+        e = self.engine({"DS4_FAKE_PROMPT_CHUNK": "128", "DS4_FAKE_STEP_DELAY_MS": "5",
+                         "STRATA_DS4_MIXED_PREFILL_CHUNK": "32", "STRATA_DS4_READ_PIECES": "0",
+                         "STRATA_DS4_READ_ROUNDS": "1"})
+        stream = e.send(prompt(70, 80), "aaaa", answer=256)
+        while not e.q.get(timeout=30).startswith(f"T {stream} "):
+            pass
+
+        ids = prompt(71, 246)
+        ingest = e.send(ids, "bbbb")
+        completed = {}
+        pending = []
+        while len(completed) < 2:
+            fields = e.q.get(timeout=30).split()
+            if fields[0] == "PP" and int(fields[1]) == ingest:
+                pending.append(int(fields[2]))
+            if fields[0] == "T" and int(fields[1]) == stream and pending and pending[-1] != len(ids):
+                pending.append("decode")
+            if fields[0] == "DONE":
+                completed[int(fields[1])] = (int(fields[2]), int(fields[9]))
+
+        self.assertEqual(pending, [64, "decode", 128, "decode", 192, "decode", len(ids)])
+        self.assertEqual(completed, {stream: (256, 0), ingest: (ANSWER, 0)})
+        self.assertEqual(e.gen(ids, "bbbb"), len(ids) - 1)
+        self.assertEqual(e.gen(ids, "cccc"), 0)
+        e.log.seek(0)
+        limits = [int(line.split()[-1]) for line in e.log if line.startswith("fake prompt chunk limit ")]
+        self.assertEqual(limits, [32, 0] * 4)
 
     def test_a_scope_s_conversation_survives_another_scope_taking_its_place(self):
         e = self.engine()

@@ -1356,7 +1356,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
             const bool keep_start = !start_stop && prefix_max > 0 && from == 0 && next_cut == 0 && next_cut < cuts.size() &&
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
-            if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit()) {
+            if (next_cut < cuts.size() && !last_window && !start_kept && piece - (done - start) >= rest &&
+                rest <= (size_t) m.feed_unit()) {
                 std::vector<int64_t> rel;
                 for (size_t j = next_cut; j < cuts.size(); ++j) rel.push_back(cuts[j].pos - (int64_t) done);
                 if (m.marks_inside((int) rest, rel))
@@ -1649,6 +1650,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                              (size_t) env_count("STRATA_DS4_READ_PIECE", 1)
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("STRATA_DS4_READ_ROUNDS", 1);
+        // Use a shorter wave, one chunk per stage, before returning to a streaming answer. Lone prompt reads keep
+        // their full chunks, as do requests with pictures. This also works with READ_PIECES off.
+        const int mixed_chunk = m.pipeline_stages() > 1
+                                    ? std::min(m.prompt_chunk(), env_count("STRATA_DS4_MIXED_PREFILL_CHUNK", 0))
+                                    : 0;
+        const size_t mixed_piece = (size_t) mixed_chunk * (size_t) m.pipeline_stages();
+        const auto mixed_prefill_active = [&] {
+            return mixed_chunk > 0 && std::any_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& a) {
+                return !a->reading && !a->done && a->produced > 0;
+            });
+        };
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -1902,7 +1914,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (a.P.done == a.r.ids.size()) start_answer(a);
         };
         // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts
-        const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
+        const auto one_piece = [&](const Act* a) {
+            return a->r.ids.size() - a->P.done <= (mixed_prefill_active() ? mixed_piece : read_piece);
+        };
         const auto join_read = [&](Act* a) {
             if (!one_piece(a)) {
                 read_line.push_back(a);
@@ -1960,7 +1974,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             a->seq = best;
             a->reading = true;
-            if (!read_pieces || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
+            if ((!read_pieces && !mixed_prefill_active()) || !a->P.pics.empty()) {
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);
@@ -2000,7 +2014,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
-            if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
+            if (!a->done) {
+                const bool mixed = mixed_prefill_active();
+                size_t piece = mixed ? mixed_piece : read_piece;
+                if (alone) piece = a->r.ids.size();
+                if (mixed) m.set_prompt_chunk_limit(mixed_chunk);
+                read_turn(*a, piece, alone);
+                if (mixed) m.set_prompt_chunk_limit(0);
+            }
             if (a->reading && !a->done) read_line.push_back(a);
         };
         std::function<void()> settle;

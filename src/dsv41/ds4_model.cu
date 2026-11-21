@@ -1083,6 +1083,7 @@ struct Model::Impl {
     unsigned win_seq = 0;             // the windows the threads ran (the hand-offs' seq)
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
     int chunk = 0, chunk_min = 512;
+    int prompt_chunk_limit = 0;
     static constexpr bool kChunkedPromptDefault = true;   // the layer-major prompt is the default (gate: KL 0.1685 vs 0.1686, 8K prompt 6x, decode within 2% - ds4 notes-dsv41-r97)
     static constexpr int kFlowChunkMin = 2;   // chunk_min with every device's layers on the flow (see load)
     // --prefill-chunk at most (route() runs in kVlRows-row slabs).  The default stays kVlRows: a 16384-token chunk
@@ -13142,7 +13143,8 @@ struct Model::Impl {
         int skip = std::min(n - 1, n + after - keep);   // (at least the last row through every layer)
         if (inner != nullptr && !inner->empty()) skip = std::min(skip, (int) (inner->front().first - pos) - keep);
         const int a = yl > 0 && skip >= kYocoMin ? skip : 0;
-        const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
+        const int capacity = prompt_chunk_limit > 0 ? prompt_chunk_limit : chunk;
+        const int nc = (n + capacity - 1) / capacity, per = (n + nc - 1) / nc;
         if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %d per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, nc, per, yl, keep, a,
                                                        after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
         Run run;
@@ -15189,6 +15191,7 @@ void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }
 int Model::fed() const { return p_->fed_n; }
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
+void Model::set_prompt_chunk_limit(int rows) { p_->prompt_chunk_limit = std::clamp(rows, 0, p_->chunk); }
 bool Model::cancelled() const { return p_->halted; }
 void Model::begin_request() { p_->begin_request(); }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {

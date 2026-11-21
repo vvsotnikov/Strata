@@ -187,6 +187,8 @@ public:
     /// another): a read of that many chunks keeps them all busy - --parallel's prompt pieces are that many chunks.
     int prompt_chunk() const;
     int pipeline_stages() const;
+    /// Cap the rows per prompt pipeline chunk (0 uses the configured capacity).
+    void set_prompt_chunk_limit(int rows);
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();
     int64_t pos() const;

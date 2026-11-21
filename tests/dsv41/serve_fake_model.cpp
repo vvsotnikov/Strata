@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace strata::ds4 {
 
@@ -37,6 +39,8 @@ struct Model::Impl {
     int bound = 0;
     int64_t max_context = 32768;
     int last_fed = 0;
+    int prompt_chunk = 0;
+    int step_delay_ms = 0;
     Stats stats;
     Seq& s() { return seqs[(size_t) bound]; }
     const Seq& s() const { return seqs[(size_t) bound]; }
@@ -62,10 +66,13 @@ Model::~Model() = default;
 bool Model::load(const Options& o, std::string&) {
     p_->seqs.assign((size_t) std::max(1, o.seqs), Seq{});
     p_->max_context = o.max_context;
+    if (const char* v = std::getenv("DS4_FAKE_PROMPT_CHUNK")) p_->prompt_chunk = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("DS4_FAKE_STEP_DELAY_MS")) p_->step_delay_ms = std::max(0, std::atoi(v));
     return true;
 }
 
 bool Model::step(int token, bool, std::string&) {
+    if (p_->step_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(p_->step_delay_ms));
     p_->push(&token, 1);
     return true;
 }
@@ -115,14 +122,17 @@ bool Model::verify(int y, const std::vector<int>&, float, float, int, float, uin
     return true;
 }
 
-int Model::feed_unit() const { return 16; }
+int Model::feed_unit() const { return p_->prompt_chunk > 0 ? (int) p_->max_context : 16; }
 void Model::set_progress(std::function<void(int64_t)>) {}
 void Model::set_cancel(std::function<bool()>) {}
 bool Model::cancelled() const { return false; }
 void Model::set_yield(std::function<bool()>) {}
 int Model::fed() const { return p_->last_fed; }
-int Model::prompt_chunk() const { return 0; }
-int Model::pipeline_stages() const { return 1; }
+int Model::prompt_chunk() const { return p_->prompt_chunk; }
+int Model::pipeline_stages() const { return p_->prompt_chunk > 0 ? 2 : 1; }
+void Model::set_prompt_chunk_limit(int rows) {
+    std::fprintf(stderr, "fake prompt chunk limit %d\n", rows);
+}
 void Model::begin_request() {}
 int64_t Model::pos() const { return (int64_t) p_->s().tokens.size(); }
 int64_t Model::max_context() const { return p_->max_context; }
