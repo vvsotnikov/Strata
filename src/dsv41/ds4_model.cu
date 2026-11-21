@@ -29,6 +29,7 @@
 #include "ds4_pcie.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_pool.hpp"
+#include "ds4_iq_dependencies.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
@@ -8443,41 +8444,58 @@ struct Model::Impl {
                 }
         }
         double tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
-        std::function<void(int)> f[4];
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
-                const void* ap[kEntMax];
-                float* hp[kEntMax];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = x_act(en, i);
-                    hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
-                }
-                // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
-                // block size of the type)
-                gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
-                                   r0 - X * FFh, r1 - X * FFh, lim);
-            };
-        run_nodes(ne * GB, f);
-        double tr1 = now_ms(); if (cpulog) t_r1 += tr1 - tq1;
-        for (const Ent& en : ents)
+        auto entry = [&](int e) -> const Ent& { return ents[(size_t) (ord != nullptr ? ord[e] : e)]; };
+        auto gate_up = [&](int j, int X) {
+            const Ent& en = entry(j / GB);
+            const int r0 = (j % GB) * RB, r1 = std::min(FFh, r0 + RB);
+            const void* ap[kEntMax];
+            float* hp[kEntMax];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;
+            }
+            // Part X holds whole rows of each matrix, independent of the block size.
+            gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
+                               r0, r1, lim);
+        };
+        auto quant = [&](const Ent& en) {
             for (int i = 0; i < en.n; ++i)
                 gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
                                  aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        };
+        auto down = [&](int j, int X) {
+            const Ent& en = entry(j / DB);
+            const int r0 = (j % DB) * RB, r1 = std::min(Eh, r0 + RB);
+            const void* hp[kEntMax];
+            float* yp[kEntMax];
+            for (int i = 0; i < en.n; ++i) {
+                hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;
+            }
+            gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0, r1);
+        };
+        static const bool dep = env_f("DS4_IQ_CPU_DEP", 0.0f) != 0.0f;
+        if (dep && NH == 1 && ne > 0 && pools[0]->size() > 1 && !cpulog) {
+            // Every entry has private h/output slots; quant can reuse them after its own gate/up reads.
+            run_iq_dependencies<kSlots>(*pools[0], ne, GB, DB, [&](int j) { gate_up(j, 0); },
+                                        [&](int e) { quant(entry(e)); }, [&](int j) { down(j, 0); });
+            if (prof_on) {
+                static double total = 0;
+                static long calls = 0;
+                total += now_ms() - tq1;
+                if (++calls % 1000 == 0)
+                    std::fprintf(stderr, "ds4 prof CPU lane (IQ dependency) per call: n %ld, expert work %.3f ms\n",
+                                 calls, total / calls);
+            }
+            return;
+        }
+        std::function<void(int)> f[4];
+        for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { gate_up(j, X); };
+        run_nodes(ne * GB, f);
+        double tr1 = now_ms(); if (cpulog) t_r1 += tr1 - tq1;
+        for (const Ent& en : ents) quant(en);
         double tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
-                const void* hp[kEntMax];
-                float* yp[kEntMax];
-                for (int i = 0; i < en.n; ++i) {
-                    hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
-                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
-                }
-                gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
-            };
+        for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { down(j, X); };
         run_nodes(ne * DB, f);
         if (cpulog) t_r2 += now_ms() - tq2;
         {   // DS4_PROF: where the CPU lane's time goes (act prep + prefetch, gate/up, h quant, down), summed
