@@ -3106,6 +3106,21 @@ struct Model::Impl {
             b += (size_t) g.win * win_rb() + (2u << 20);
             l.dense_bytes = b;
         }
+        // Keep DSpark's blocks together. A downstream standalone device can host the drafter
+        // without reducing the tighter TP member's budget for every target expert.
+        size_t draft_group = 0;
+        if (g.n_mtp > 0) {
+            if (const char* requested = std::getenv("DS4_DRAFT_GROUP")) {
+                char* end = nullptr;
+                const long group = std::strtol(requested, &end, 10);
+                if (end == requested || *end != '\0' || group < 0 || (size_t) group >= groups.size() ||
+                    (group != 0 && groups[(size_t) group].mem.size() != 1)) {
+                    err = "DS4_DRAFT_GROUP must be 0 or the index of a standalone GPU group";
+                    return false;
+                }
+                draft_group = (size_t) group;
+            }
+        }
         const size_t head_b = mat_bytes("head") + (size_t) g.vocab * 4 + (16u << 20);
         const size_t per_dev_fixed = (size_t) o.reserve_mib << 20;
         const size_t kv_per_src_dev = 0;   // counted after the split
@@ -3153,7 +3168,7 @@ struct Model::Impl {
                     cap[(size_t) gi] = mn * nm;
                 }
                 for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                    if (l.mtp) cap[draft_group] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
                 cap[(size_t) G - 1] -= (double) head_b;
                 std::vector<double> pe(NL + 1, 0.0), pd(NL + 1, 0.0);   // prefix sums: experts, dense
                 for (int il = 0; il < NL; ++il) {
@@ -3185,7 +3200,7 @@ struct Model::Impl {
                     b = a;
                 }
             }
-            // DS4_SPLIT=a,b,..: the trunk layers each group takes (the drafter stays with the first)
+            // DS4_SPLIT=a,b,..: the trunk layers each group takes
             if (const char* sp = std::getenv("DS4_SPLIT")) {
                 std::vector<int> n;
                 for (const char* q = sp; *q;) {
@@ -3198,6 +3213,9 @@ struct Model::Impl {
                     for (int j = 0; j < n[gi] && il < g.nl; ++j) L[(size_t) il++].grp = (int) gi;
                 for (; il < g.nl; ++il) L[(size_t) il].grp = (int) groups.size() - 1;
             }
+            if (draft_group != 0)
+                for (Layer& l : L)
+                    if (l.mtp) l.grp = (int) draft_group;
             for (Layer& l : L) {
                 l.dev = groups[(size_t) l.grp].mem[0];
                 l.nm = l.mtp ? 1 : (int) groups[(size_t) l.grp].mem.size();   // (the drafter's blocks: on the lead alone)
@@ -3205,6 +3223,8 @@ struct Model::Impl {
             head_dev = L[(size_t) g.nl - 1].dev;
             d_dev = g.n_mtp > 0 ? L[(size_t) g.nl].dev : 0;
         }
+        if (draft_group != 0)
+            std::fprintf(stderr, "ds4: DSpark drafter on CUDA%d (group %zu)\n", devs[(size_t) d_dev].id, draft_group);
         // the dense weights (attention, the shared experts, the head) always live in VRAM - only the routed experts
         // can go to RAM, the CPU lane or the disk - so a GPU whose free memory cannot hold its layers' dense weights
         // cannot run them: said here, before anything loads, instead of a cudaMalloc failure part way in (Maya-XS on
