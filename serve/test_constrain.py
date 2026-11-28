@@ -164,6 +164,30 @@ class Pump(unittest.TestCase):
         self.assertEqual(e.proc.stdin.getvalue(), "MF 3\n")         # the engine never waits out its 5 s
         self.assertEqual(e.rid_q[3].get_nowait(), "T 65\n")         # and the request's lines still reach it
 
+    def test_metrics_count_masked_answers_give_ups_and_misses(self):
+        e = self.engine()
+        vocab = constrain.Vocab(ByteVocabTokenizer(), [EOS])
+        spec = constrain.Spec(vocab, FORMAT, thinking=False)
+        before = constrain.counters.view()
+
+        def answer(ids, max_new, sampling, cancel, embeddings, prefill_only, _proc, _rid, _lines, mask_keys=""):
+            if _rid in (1, 2):
+                e._answer_mask(f"MQ {_rid}\n", e.proc)           # one token masked
+            if _rid == 2:
+                e._mask_given_up(f"MG {_rid}\n")                # then the engine gave the mask up
+            yield 1
+
+        e._generate_pass = answer
+        for rid in (1, 2):
+            list(e._generate([1], 8, {constrain.KEY: spec}, threading.Event(), _rid=rid))
+        list(e._generate([THINK], 8, {constrain.KEY: constrain.Spec(vocab, FORMAT, thinking=True)},
+                         threading.Event(), _rid=3))            # thinking only: never reached its answer, not counted
+        Service._with_constraint(types.SimpleNamespace(family="deepseek41", engine=e, tok=ByteVocabTokenizer(),
+                                                       stop_ids={EOS}),
+                                 {"response_format": {"type": "json_schema", "json_schema": {"schema": 5}}}, False, None)
+        after = constrain.counters.view()
+        self.assertEqual({k: after[k] - before[k] for k in after}, {"answers": 1, "tokens": 2, "given_up": 1, "off": 1})
+
     def test_one_conversation_is_rid_minus_one(self):
         e = self.engine()
         vocab = constrain.Vocab(ByteVocabTokenizer(), [EOS])

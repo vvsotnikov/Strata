@@ -1526,6 +1526,9 @@ class StrataEngine:
             if line.startswith("MQ "):
                 self._answer_mask(line, proc)
                 continue
+            if line.startswith("MG "):                  # the engine gave a request's mask up (no reply in time, or one
+                self._mask_given_up(line)               # it could not use): that answer is not masked from here on
+                continue
             if self.masks and line.startswith("T "):
                 self._feed_mask(line, multi)
             if multi:                                   # DeepSeek --parallel: `T <rid> <id>`, `PP <rid> ...`, `DONE <rid> ...`, `ERR <rid> ...`
@@ -1891,6 +1894,17 @@ class StrataEngine:
                 c.feed(t)
             except Exception as e:  # noqa: BLE001 - a matcher's failure must never take the pump down
                 c.failed = type(e).__name__
+
+    def _mask_given_up(self, line: str) -> None:
+        f = line.split()
+        try:
+            rid = int(f[1])
+        except (IndexError, ValueError):
+            return
+        with self.masks_lock:
+            c = self.masks.get(rid)
+        if c is not None and c.failed is None:
+            c.failed = "the engine gave the mask up"
 
     def _answer_mask(self, line: str, proc) -> None:
         """The engine's `MQ <rid>`: the request's mask for its next token, or MF (no mask: the answer is validated
@@ -2947,6 +2961,7 @@ class StrataEngine:
             with self.masks_lock:
                 if self.masks.get(key) is c:
                     del self.masks[key]
+            constrain.counters.passed(c)
             if c.masked:
                 print(f"[strata] constrained decoding: {c.masked} tokens picked under the JSON grammar"
                       + (f" (then given up: {c.failed})" if c.failed else ""), flush=True)
@@ -5923,6 +5938,7 @@ class Service:
                 "conversation_cache": {**conversation_cache_view(engine, hist, totals, parked,
                                                                  getattr(self.engine, "cache_stat", None)),
                                        "prompts_kept": len(self.prompts.entries) if self.prompts is not None else None},
+                "constrained": constrain.counters.view(),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -6466,11 +6482,13 @@ class Service:
             return sampling
         if not constrain.available():
             constrain.note_once("constrained decoding is off: the Python package llguidance is not installed")
+            constrain.counters.unmasked()
             return sampling
         try:
             spec = constrain.Spec(constrain.vocab_for(self.tok, self.stop_ids), rf, thinking)
         except Exception as e:  # noqa: BLE001 - an unsupported schema keyword, a tokenizer without </think>
             print(f"[strata] constrained decoding off for a request: {e}", flush=True)
+            constrain.counters.unmasked()
             return sampling
         return {**(sampling or {}), constrain.KEY: spec}
 

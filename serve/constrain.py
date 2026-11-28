@@ -34,6 +34,37 @@ def available() -> bool:
     return _llg is not None
 
 
+class Counters:
+    """/metrics "constrained": answers written under their mask to the end, the tokens that took, answers whose mask
+    was given up partway (by this server or by the engine: MG), and requests that would have been masked but were
+    not (llguidance missing, a schema it cannot compile)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.answers = self.tokens = self.given_up = self.off = 0
+
+    def passed(self, c: "Constraint") -> None:
+        if not c.masked and c.failed is None:
+            return                              # a pass that never reached its answer (thinking only, or stopped)
+        with self.lock:
+            self.tokens += c.masked
+            if c.failed is None:
+                self.answers += 1
+            else:
+                self.given_up += 1
+
+    def unmasked(self) -> None:
+        with self.lock:
+            self.off += 1
+
+    def view(self) -> dict:
+        with self.lock:
+            return {"answers": self.answers, "tokens": self.tokens, "given_up": self.given_up, "off": self.off}
+
+
+counters = Counters()
+
+
 def note_once(msg: str) -> None:
     with _note_lock:
         if msg in _noted:
