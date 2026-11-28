@@ -1521,12 +1521,13 @@ class StrataEngine:
                 if stat is not None and self.proc is proc:
                     self.cache_stat = stat
                 continue
-            if self.masks:                              # constrained decoding: before the line is routed
-                if line.startswith("MQ "):
-                    self._answer_mask(line, proc)
-                    continue
-                if line.startswith("T "):
-                    self._feed_mask(line, multi)
+            # constrained decoding, before the line is routed: every MQ is answered (MF when no pass of that request is
+            # registered), since the engine holds every conversation's step until it is
+            if line.startswith("MQ "):
+                self._answer_mask(line, proc)
+                continue
+            if self.masks and line.startswith("T "):
+                self._feed_mask(line, multi)
             if multi:                                   # DeepSeek --parallel: `T <rid> <id>`, `PP <rid> ...`, `DONE <rid> ...`, `ERR <rid> ...`
                 head, _, rest = line.partition(" ")
                 if head in ("T", "PP", "DONE", "ERR") and rest[:1].isdigit():

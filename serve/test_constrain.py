@@ -155,6 +155,15 @@ class Pump(unittest.TestCase):
         self.assertNotIn(ord(","), allowed(reply))
         self.assertEqual(other, "MF 9")
 
+    def test_the_pump_answers_every_mq_even_with_no_pass_registered(self):
+        import queue
+        e = self.engine()
+        e.proc.stdout = iter(["MQ 3\n", "T 3 65\n"])
+        e.lines, e.slot_q, e.slot_busy, e.rid_q, e.multi = queue.Queue(), [], [], {3: queue.Queue()}, 4
+        e._pump()
+        self.assertEqual(e.proc.stdin.getvalue(), "MF 3\n")         # the engine never waits out its 5 s
+        self.assertEqual(e.rid_q[3].get_nowait(), "T 65\n")         # and the request's lines still reach it
+
     def test_one_conversation_is_rid_minus_one(self):
         e = self.engine()
         vocab = constrain.Vocab(ByteVocabTokenizer(), [EOS])
