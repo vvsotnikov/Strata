@@ -221,6 +221,18 @@ class Mask(unittest.TestCase):
                 toks, _ = e.done(other)
                 self.assertEqual(toks, [50, 51, EOS])
 
+    def test_one_conversation_masks_again_after_a_stop(self):
+        # a bare STOP (one conversation) ends that request only: the next masked request still gets its masks
+        allow = [60, 61, EOS]
+        e = self.engine([50, 51, 52, EOS], answer=lambda rid, n: f"MK {rid} {mask_of(allow[min(n, 2)])}")
+        e.send(prompt(11), "", answer=200)
+        e.write("STOP")
+        e.done()
+        e.send(prompt(12), " mask=1")
+        toks, done = e.done()
+        self.assertEqual(toks, [60, 61, EOS])
+        self.assertIn(" stop ", done)
+
     def test_a_reply_the_engine_cannot_use_leaves_the_answer_unmasked(self):
         for bad in ("MK {rid} !!not-base64!!", "MK {rid} " + base64.b64encode(bytes(VOCAB // 8)).decode()):
             with self.subTest(bad=bad[:12]):

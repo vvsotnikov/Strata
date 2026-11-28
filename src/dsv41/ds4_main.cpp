@@ -147,12 +147,14 @@ struct Lines {
     // the server's answers to MQ (ds4_mask.hpp: MK <rid> <mask>, MF <rid>), by request: never in the queue of lines
     std::map<long long, std::string> replies;
     // the reply to `rid`'s MQ, waiting at most `ms`: 1 it came, 0 not in time, -1 the request was stopped or the
-    // input ended
-    int reply_for(long long rid, std::string& l, int ms) {
+    // input ended.  `one`: one conversation, whose STOP is the bare one (`stop`, cleared at each GEN; `stop_all`
+    // stays set once a bare STOP came, so it would stop every later request)
+    int reply_for(long long rid, std::string& l, int ms, bool one) {
         std::unique_lock<std::mutex> lk(mu);
         const auto ready = [&] {
-            return replies.count(rid) != 0 || eof || stop_all.load() ||
-                   std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
+            if (replies.count(rid) != 0 || eof) return true;
+            if (one) return stop.load();
+            return stop_all.load() || std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
         };
         if (!cv.wait_for(lk, std::chrono::milliseconds(ms), ready)) return 0;
         const auto it = replies.find(rid);
@@ -624,15 +626,16 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
 // A masked request's next pick (ds4_mask.hpp): `MQ <rid>` written before the model's step, so the server's answer is
 // on its way while the step runs; mask_take() then reads it (at most kMaskWaitMs) and sets the mask for the pick.  MF,
 // a reply the engine cannot use, or no reply in time: no mask for the rest of the request (the server's validation of
-// the answer still decides).  false: the request was stopped (or the input ended) while it waited.
-constexpr int kMaskWaitMs = 30000;
+// the answer still decides).  false: the request was stopped (or the input ended) while it waited.  The server answers
+// in well under a millisecond, and a wait holds every conversation's step: it is short.
+constexpr int kMaskWaitMs = 5000;
 void mask_ask(long long rid) {
     std::printf("MQ %lld\n", rid);
     std::fflush(stdout);
 }
-bool mask_take(strata::ds4::Model& m, Lines& in, long long rid, strata::ds4::mask::State& ms) {
+bool mask_take(strata::ds4::Model& m, Lines& in, long long rid, strata::ds4::mask::State& ms, bool one = false) {
     std::string line, why;
-    const int got = in.reply_for(rid, line, kMaskWaitMs);
+    const int got = in.reply_for(rid, line, kMaskWaitMs, one);
     if (got < 0) return false;
     bool free = false;
     std::vector<uint32_t> words;
@@ -1710,7 +1713,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         in.drop_reply(r.rid);
         if (ms.active()) {
             mask_ask(r.rid);
-            mask_take(m, in, r.rid, ms);   // (stopped while it waited: the loop below ends the request first)
+            mask_take(m, in, r.rid, ms, true);   // (stopped while it waited: the loop below ends the request first)
         }
         int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
         m.set_mask(nullptr, 0);
@@ -1774,7 +1777,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (masked) {
                     mask_ask(r.rid);
                     pick = [&] {
-                        if (mask_take(m, in, r.rid, ms)) return true;
+                        if (mask_take(m, in, r.rid, ms, true)) return true;
                         waited_out = true;
                         return false;
                     };
