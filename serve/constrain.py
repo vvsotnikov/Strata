@@ -111,18 +111,22 @@ def format_of(req: dict):
 
 
 def grammar(rf: dict) -> str:
-    """The Lark grammar of the answer: optional whitespace, then one JSON value of the schema (json_object: any
-    object).  Lenient: a keyword the grammar cannot express (not, if/then, uniqueItems, an unknown format) is left to
-    the validation after the turn, and every other rule of the schema is still masked."""
+    """The Lark grammar of the answer: at most 4 whitespace characters, then one JSON value of the schema
+    (json_object: any object), written compact with ", " and ": " between items - a grammar that lets whitespace run
+    on lets a model write blank lines up to max_tokens (vLLM's xgrammar did, until disable_any_whitespace); the
+    answer the client gets is the validated JSON written compact anyway.  Lenient: a keyword the grammar cannot
+    express (not, if/then, uniqueItems, an unknown format) is left to the validation after the turn, and every other
+    rule of the schema is still masked."""
     if rf["type"] == "json_object":
         schema = {"type": "object"}
     else:
         schema = (rf.get("json_schema") or {}).get("schema")
         if not isinstance(schema, dict):
             raise ValueError("json_schema without a schema object")
-    schema = {**schema, "x-guidance": {"lenient": True}}
+    schema = {**schema, "x-guidance": {"lenient": True, "whitespace_flexible": False, "item_separator": ", ",
+                                       "key_separator": ": "}}
     return _llg.LLMatcher.grammar_from_lark(
-        "start: WS? json\nWS: /[ \\t\\r\\n]+/\njson: %json " + json.dumps(schema, ensure_ascii=False) + "\n")
+        "start: WS? json\nWS: /[ \\t\\r\\n]{1,4}/\njson: %json " + json.dumps(schema, ensure_ascii=False) + "\n")
 
 
 class Spec:

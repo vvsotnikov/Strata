@@ -66,6 +66,14 @@ class Mask(unittest.TestCase):
         self.assertEqual(allowed(c.reply(5)), {EOS})                 # complete: only the end
         self.assertEqual(c.masked, 4)
 
+    def test_whitespace_cannot_run_on(self):
+        c = constrain.Spec(self.vocab, FORMAT, thinking=False).for_pass([1])
+        feed_text(c, "\n\n\n\n")                                  # at most 4 before the JSON
+        self.assertEqual(allowed(c.reply(1)) & {ord("\n"), ord(" "), ord("{")}, {ord("{")})
+        feed_text(c, '{"gaps": ')                                     # compact, ", " and ": " between items
+        self.assertNotIn(ord(" "), allowed(c.reply(1)))
+        self.assertNotIn(ord("\n"), allowed(c.reply(1)))
+
     def test_no_special_token_is_allowed_inside_the_answer(self):
         c = constrain.Spec(self.vocab, FORMAT, thinking=False).for_pass([1])
         feed_text(c, '{"gaps": ["')
