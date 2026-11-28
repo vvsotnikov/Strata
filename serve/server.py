@@ -86,6 +86,7 @@ from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve import constrain  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -1478,6 +1479,10 @@ class StrataEngine:
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
+        # constrained decoding (serve/constrain.py): each masked pass's matcher by its rid (-1 with one conversation),
+        # fed and asked by the pump alone
+        self.masks: dict[int, object] = {}
+        self.masks_lock = threading.Lock()
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
@@ -1516,6 +1521,12 @@ class StrataEngine:
                 if stat is not None and self.proc is proc:
                     self.cache_stat = stat
                 continue
+            if self.masks:                              # constrained decoding: before the line is routed
+                if line.startswith("MQ "):
+                    self._answer_mask(line, proc)
+                    continue
+                if line.startswith("T "):
+                    self._feed_mask(line, multi)
             if multi:                                   # DeepSeek --parallel: `T <rid> <id>`, `PP <rid> ...`, `DONE <rid> ...`, `ERR <rid> ...`
                 head, _, rest = line.partition(" ")
                 if head in ("T", "PP", "DONE", "ERR") and rest[:1].isdigit():
@@ -1864,6 +1875,46 @@ class StrataEngine:
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
+
+    def _feed_mask(self, line: str, multi) -> None:
+        """A token line (`T <rid> <id>`, one conversation `T <id>`) to its masked request's matcher."""
+        f = line.split()
+        try:
+            rid, t = (int(f[1]), int(f[2])) if multi else (-1, int(f[1]))
+        except (IndexError, ValueError):
+            return
+        with self.masks_lock:
+            c = self.masks.get(rid)
+        if c is not None:
+            try:
+                c.feed(t)
+            except Exception as e:  # noqa: BLE001 - a matcher's failure must never take the pump down
+                c.failed = type(e).__name__
+
+    def _answer_mask(self, line: str, proc) -> None:
+        """The engine's `MQ <rid>`: the request's mask for its next token, or MF (no mask: the answer is validated
+        after).  Answered here, by the pump, so it never waits for the request's own thread."""
+        f = line.split()
+        try:
+            rid = int(f[1])
+        except (IndexError, ValueError):
+            return
+        with self.masks_lock:
+            c = self.masks.get(rid)
+        reply = f"MF {rid}"
+        if c is not None:
+            try:
+                reply = c.reply(rid)
+            except Exception as e:  # noqa: BLE001 - as above
+                c.failed = type(e).__name__
+                constrain.note_once(f"constrained decoding: gave the mask up in an answer ({c.failed})")
+        try:
+            with self.wlock:
+                if self.proc is proc:
+                    proc.stdin.write(reply + "\n")
+                    proc.stdin.flush()
+        except (OSError, ValueError):
+            pass                                        # the engine is gone: its requests end on EOF
 
     def _send(self, text: str, proc=None):
         btrace("send>", text[:60])
@@ -2879,6 +2930,28 @@ class StrataEngine:
 
     def _generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False,
                   _proc=None, _rid=None, _lines=None):
+        """_generate_pass, with a masked request's matcher for this pass (serve/constrain.py) registered while it runs."""
+        spec = (sampling or {}).get(constrain.KEY)
+        if spec is None or prefill_only:
+            yield from self._generate_pass(ids, max_new, sampling, cancel, embeddings, prefill_only, _proc, _rid, _lines)
+            return
+        c = spec.for_pass(ids)
+        key = _rid if _rid is not None else -1
+        with self.masks_lock:
+            self.masks[key] = c
+        try:
+            yield from self._generate_pass(ids, max_new, sampling, cancel, embeddings, prefill_only, _proc, _rid,
+                                           _lines, mask_keys=spec.keys(c))
+        finally:
+            with self.masks_lock:
+                if self.masks.get(key) is c:
+                    del self.masks[key]
+            if c.masked:
+                print(f"[strata] constrained decoding: {c.masked} tokens picked under the JSON grammar"
+                      + (f" (then given up: {c.failed})" if c.failed else ""), flush=True)
+
+    def _generate_pass(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False,
+                       _proc=None, _rid=None, _lines=None, mask_keys=""):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -2904,8 +2977,8 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         rid_key = f" rid={rid}" if rid is not None else ""
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{rid_key} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{rid_key}"
+        keys = self.sampling_keys(sampling or {}) + mask_keys
+        head = f"GENI {int(max_new)}{keys}{rid_key} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}{rid_key}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -6383,6 +6456,23 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def _with_constraint(self, sampling, thinking, tools):
+        """`sampling` with the request's JSON grammar for the engine to mask its answer with (serve/constrain.py): a
+        JSON response format, no tools, the DeepSeek engine and llguidance installed.  Anything else, or a schema
+        llguidance refuses, as before: the answer is validated after the turn."""
+        rf = constrain.format_of(sampling or {})
+        if rf is None or tools or self.family != "deepseek41" or not hasattr(self.engine, "masks"):
+            return sampling
+        if not constrain.available():
+            constrain.note_once("constrained decoding is off: the Python package llguidance is not installed")
+            return sampling
+        try:
+            spec = constrain.Spec(constrain.vocab_for(self.tok, self.stop_ids), rf, thinking)
+        except Exception as e:  # noqa: BLE001 - an unsupported schema keyword, a tokenizer without </think>
+            print(f"[strata] constrained decoding off for a request: {e}", flush=True)
+            return sampling
+        return {**(sampling or {}), constrain.KEY: spec}
+
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
@@ -6393,6 +6483,7 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        sampling = self._with_constraint(sampling, thinking, tools)
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
         if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
