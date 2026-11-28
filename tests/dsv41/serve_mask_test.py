@@ -31,7 +31,7 @@ def mask_of(*allowed):
 class Engine:
     """The fake engine; `answer(rid, n)` -> the reply to that request's n-th MQ (n from 0), or None for no reply."""
 
-    def __init__(self, folder, script, parallel=0, drafts=False, answer=None):
+    def __init__(self, folder, script, parallel=0, drafts=False, answer=None, wait_ms=None):
         self.parallel, self.rid = parallel, 0
         self.answer = answer or (lambda rid, n: f"MF {rid}")
         self.asked = {}                                  # rid -> MQ count
@@ -43,6 +43,8 @@ class Engine:
         env = {**os.environ, "DS4_FAKE_SCRIPT": ",".join(map(str, script))}
         if drafts:
             env["DS4_FAKE_DRAFT"] = "1"
+        if wait_ms is not None:
+            env["DS4_MASK_WAIT_MS"] = str(wait_ms)
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True,
                                   bufsize=1, env=env)
         self.q = queue.Queue()
@@ -206,7 +208,8 @@ class Mask(unittest.TestCase):
     def test_a_request_stopped_while_it_waits_for_its_mask_ends_and_the_others_go_on(self):
         for parallel in (0, 2):
             with self.subTest(parallel=parallel):
-                e = self.engine([50, 51, EOS], parallel=parallel, answer=lambda rid, n: None)   # never answers
+                e = self.engine([50, 51, EOS], parallel=parallel, answer=lambda rid, n: None,   # never answers
+                                wait_ms=30000)
                 rid = e.send(prompt(8), " mask=1")
                 for _ in range(200):
                     if e.asked:
@@ -241,6 +244,18 @@ class Mask(unittest.TestCase):
                 toks, _ = e.done()
                 self.assertEqual(toks, [50, 51, EOS])
                 self.assertEqual(e.asked, {-1: 1})       # given up after the first
+                self.assertIn("MG -1", e.lines)          # and the server told
+
+    def test_no_reply_in_time_leaves_the_answer_unmasked_and_the_server_told(self):
+        for parallel in (0, 2):
+            with self.subTest(parallel=parallel):
+                e = self.engine([50, 51, EOS], parallel=parallel, answer=lambda rid, n: None, wait_ms=100)
+                rid = e.send(prompt(13), " mask=1")
+                toks, done = e.done(rid)
+                self.assertEqual(toks, [50, 51, EOS])
+                self.assertIn(" stop ", done)
+                self.assertIn(f"MG {-1 if rid is None else rid}", e.lines)
+                self.assertEqual(sum(e.asked.values()), 1)
 
 
 if __name__ == "__main__":

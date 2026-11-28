@@ -626,9 +626,13 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
 // A masked request's next pick (ds4_mask.hpp): `MQ <rid>` written before the model's step, so the server's answer is
 // on its way while the step runs; mask_take() then reads it (at most kMaskWaitMs) and sets the mask for the pick.  MF,
 // a reply the engine cannot use, or no reply in time: no mask for the rest of the request (the server's validation of
-// the answer still decides).  false: the request was stopped (or the input ended) while it waited.  The server answers
-// in well under a millisecond, and a wait holds every conversation's step: it is short.
-constexpr int kMaskWaitMs = 5000;
+// the answer still decides), and `MG <rid>` tells the server so.  false: the request was stopped (or the input ended)
+// while it waited.  The server answers in well under a millisecond and a wait holds every conversation's step: it is
+// short (DS4_MASK_WAIT_MS, tests).
+const int kMaskWaitMs = [] {
+    const char* v = std::getenv("DS4_MASK_WAIT_MS");
+    return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 500;
+}();
 void mask_ask(long long rid) {
     std::printf("MQ %lld\n", rid);
     std::fflush(stdout);
@@ -649,6 +653,8 @@ bool mask_take(strata::ds4::Model& m, Lines& in, long long rid, strata::ds4::mas
         why = "the mask could not be set";
     }
     std::fprintf(stderr, "ds4 serve: request %lld: %s; the rest of its answer is not masked\n", rid, why.c_str());
+    std::printf("MG %lld\n", rid);
+    std::fflush(stdout);
     ms.free = true;
     return true;
 }
