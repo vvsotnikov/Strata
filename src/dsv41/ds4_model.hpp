@@ -150,6 +150,11 @@ public:
     /// verify() alike: over the last `last_n` tokens the state has consumed (at most 4096; a verify window's row counts
     /// the drafts before it).  last_n 0 (or every penalty neutral): none, the picks exactly as without.
     void set_penalties(int last_n, float repeat, float freq, float present);
+    /// The tokens the next picks may take (constrained decoding: the server's JSON grammar): `n_words` little-endian
+    /// words, bit v of word v / 32 set for an allowed token v; the rest get -1e30 before the request's chain.  sample(),
+    /// sample_multi() and a verify window of one row (no drafts) take it until the next call; nullptr (or 0 words)
+    /// clears it.  false: it could not be set (the picks then run without it).
+    bool set_mask(const uint32_t* words, int n_words);
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
 

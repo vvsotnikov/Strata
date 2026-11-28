@@ -5,6 +5,9 @@
 //
 //   DS4_FAKE_MARKS_INSIDE=1   restore points inside a read are kept in one run (feed_marks), as a long read's are
 //   DS4_FAKE_ENCODE_LOG=<f>   a line for every picture the tower encodes (width height), appended to <f>
+//   DS4_FAKE_SCRIPT=<id,...>  the answer the model wants to write, token by token (then kAnswerToken); a token the
+//                             server's mask (set_mask) does not allow is replaced by the lowest one it does
+//   DS4_FAKE_DRAFT=1          the drafter proposes the script's next 3 tokens, all accepted
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 
@@ -31,6 +34,7 @@ struct Seq {
     int64_t anchor = -1;
     std::vector<int64_t> marks;
     bool changed = false;   // since the state was last set aside or taken back
+    int64_t answer_from = 0;   // where the prompt read last ended: the answer's tokens come after it
 };
 }  // namespace
 
@@ -41,7 +45,24 @@ struct Model::Impl {
     int last_fed = 0;
     int prompt_chunk = 0;
     int step_delay_ms = 0;
+    std::vector<int> script;           // DS4_FAKE_SCRIPT
+    bool drafts = false;               // DS4_FAKE_DRAFT
+    std::vector<uint32_t> mask;        // set_mask's words (empty: none)
+    std::vector<int> multi_seqs;       // the conversations of the last step_multi / step_multi_spec, by row
     Stats stats;
+    // the token the model wants at answer position `ahead` past what conversation q has read
+    int want(const Seq& q, int64_t ahead) const {
+        const int64_t i = (int64_t) q.tokens.size() - q.answer_from + ahead;
+        return i >= 0 && i < (int64_t) script.size() ? script[(size_t) i] : kAnswerToken;
+    }
+    int pick(int t) const {   // under the mask: the token if it may come, else the lowest one that may
+        if (mask.empty() || ((size_t) (t >> 5) < mask.size() && ((mask[(size_t) (t >> 5)] >> (t & 31)) & 1u))) return t;
+        for (size_t w = 0; w < mask.size(); ++w)
+            for (int b = 0; b < 32; ++b)
+                if ((mask[w] >> b) & 1u) return (int) (w * 32 + (size_t) b);
+        return t;
+    }
+    void read_done() { s().answer_from = (int64_t) s().tokens.size(); }
     Seq& s() { return seqs[(size_t) bound]; }
     const Seq& s() const { return seqs[(size_t) bound]; }
     void push(const int* t, int n) {
@@ -68,6 +89,15 @@ bool Model::load(const Options& o, std::string&) {
     p_->max_context = o.max_context;
     if (const char* v = std::getenv("DS4_FAKE_PROMPT_CHUNK")) p_->prompt_chunk = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("DS4_FAKE_STEP_DELAY_MS")) p_->step_delay_ms = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("DS4_FAKE_SCRIPT"))
+        for (const char* q = v; *q;) {
+            char* e = nullptr;
+            const long t = std::strtol(q, &e, 10);
+            if (e == q) break;
+            p_->script.push_back((int) t);
+            q = *e == ',' ? e + 1 : e;
+        }
+    p_->drafts = std::getenv("DS4_FAKE_DRAFT") != nullptr;
     return true;
 }
 
@@ -78,6 +108,7 @@ bool Model::step(int token, bool, std::string&) {
 }
 bool Model::feed(const int* tokens, int n, int, std::string&, int) {
     p_->push(tokens, n);
+    p_->read_done();
     return true;
 }
 bool Model::feed_mark(const int* tokens, int n, int, int slot, std::string&) {
@@ -85,6 +116,7 @@ bool Model::feed_mark(const int* tokens, int n, int, int slot, std::string&) {
     checkpoint(slot);
     p_->push(tokens + n - 1, 1);
     p_->last_fed = n;
+    p_->read_done();
     return true;
 }
 bool Model::feed_marks(const int* tokens, int n, int rows, int slot, const std::vector<std::pair<int64_t, bool>>& inner,
@@ -102,23 +134,32 @@ bool Model::feed_marks(const int* tokens, int n, int rows, int slot, const std::
     return ok;
 }
 bool Model::marks_inside(int, const std::vector<int64_t>&) const { return std::getenv("DS4_FAKE_MARKS_INSIDE") != nullptr; }
-int Model::sample(float, float, int, float, uint64_t, uint64_t) { return kAnswerToken; }
+int Model::sample(float, float, int, float, uint64_t, uint64_t) { return p_->pick(p_->want(p_->s(), 0)); }
+bool Model::set_mask(const uint32_t* words, int n_words) {
+    p_->mask.assign(words, words + (words != nullptr && n_words > 0 ? n_words : 0));
+    return true;
+}
 void Model::set_penalties(int, float, float, float) {}
 bool Model::logits(std::vector<float>&) { return false; }
 
-int Model::draft_block() const { return 0; }
+int Model::draft_block() const { return p_->drafts ? 4 : 0; }
 bool Model::gpus_are_gfx12() const { return false; }
 bool Model::draft(int, std::vector<int>& drafts, std::vector<float>& conf, std::string&, float, float, int, float,
                   uint64_t, uint64_t) {
     drafts.clear();
     conf.clear();
+    for (int i = 0; p_->drafts && i < 3; ++i) {   // (y is the token at the answer's next position, not fed yet)
+        drafts.push_back(p_->want(p_->s(), 1 + i));
+        conf.push_back(1.0f);
+    }
     return true;
 }
-bool Model::verify(int y, const std::vector<int>&, float, float, int, float, uint64_t, uint64_t, int& accepted, int& next,
+bool Model::verify(int y, const std::vector<int>& d, float, float, int, float, uint64_t, uint64_t, int& accepted, int& next,
                    std::string&) {
     p_->push(&y, 1);
-    accepted = 0;
-    next = kAnswerToken;
+    if (!d.empty()) p_->push(d.data(), (int) d.size());
+    accepted = (int) d.size();
+    next = p_->pick(p_->want(p_->s(), 0));
     return true;
 }
 
@@ -146,6 +187,7 @@ int Model::seq_bound() const { return p_->bound; }
 int64_t Model::seq_pos(int s) const { return (int64_t) p_->seqs[(size_t) s].tokens.size(); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seqs[(size_t) s].tokens; }
 bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string&) {
+    p_->multi_seqs.assign(seqs, seqs + n);
     for (int i = 0; i < n; ++i) {
         Seq& q = p_->seqs[(size_t) seqs[i]];
         q.tokens.push_back(tokens[i]);
@@ -153,11 +195,14 @@ bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string&) 
     }
     return true;
 }
-int Model::sample_multi(int, float, float, int, float, uint64_t, uint64_t) { return kAnswerToken; }
-bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int*, int n, std::string&) {
-    for (int i = 0; i < n; ++i) {
+int Model::sample_multi(int row, float, float, int, float, uint64_t, uint64_t) {
+    return p_->pick(p_->want(p_->seqs[(size_t) p_->multi_seqs[(size_t) row]], 0));
+}
+bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string&) {
+    p_->multi_seqs.assign(seqs, seqs + n);
+    for (int i = 0; i < n; ++i) {   // (every draft is accepted: the windows' rows all stay)
         Seq& q = p_->seqs[(size_t) seqs[i]];
-        q.tokens.push_back(toks[i][0]);
+        q.tokens.insert(q.tokens.end(), toks[i], toks[i] + lens[i]);
         q.changed = true;
     }
     return true;
@@ -169,10 +214,10 @@ bool Model::draft_multi(const int*, const int*, int n, std::vector<std::vector<i
     conf.assign((size_t) n, {});
     return true;
 }
-bool Model::verify_multi(int, const std::vector<int>&, float, float, int, float, uint64_t, uint64_t, int& accepted,
+bool Model::verify_multi(int i, const std::vector<int>& d, float, float, int, float, uint64_t, uint64_t, int& accepted,
                          int& next, std::string&) {
-    accepted = 0;
-    next = kAnswerToken;
+    accepted = (int) d.size();
+    next = p_->pick(p_->want(p_->seqs[(size_t) p_->multi_seqs[(size_t) i]], 0));
     return true;
 }
 int Model::verify_max() const { return 16; }

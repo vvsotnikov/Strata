@@ -35,6 +35,7 @@
 #include "ds4_launch.h"   // ds4_dbg
 #include "ds4_evt.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_mask.hpp"
 #include "ds4_model.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
@@ -61,6 +62,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -142,6 +144,27 @@ struct Lines {
     // --parallel: `STOP <rid>` ends that request alone (stop_rids), a bare STOP, QUIT or the input's end all of them
     std::vector<long long> stop_rids;
     std::atomic<bool> stop_all{false};
+    // the server's answers to MQ (ds4_mask.hpp: MK <rid> <mask>, MF <rid>), by request: never in the queue of lines
+    std::map<long long, std::string> replies;
+    // the reply to `rid`'s MQ, waiting at most `ms`: 1 it came, 0 not in time, -1 the request was stopped or the
+    // input ended
+    int reply_for(long long rid, std::string& l, int ms) {
+        std::unique_lock<std::mutex> lk(mu);
+        const auto ready = [&] {
+            return replies.count(rid) != 0 || eof || stop_all.load() ||
+                   std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
+        };
+        if (!cv.wait_for(lk, std::chrono::milliseconds(ms), ready)) return 0;
+        const auto it = replies.find(rid);
+        if (it == replies.end()) return -1;
+        l = std::move(it->second);
+        replies.erase(it);
+        return 1;
+    }
+    void drop_reply(long long rid) {   // (a request starting or over: an answer meant for an earlier MQ is not its)
+        std::lock_guard<std::mutex> lk(mu);
+        replies.erase(rid);
+    }
     bool stopped(long long rid) {
         if (stop_all.load()) return true;
         std::lock_guard<std::mutex> lk(mu);
@@ -150,6 +173,7 @@ struct Lines {
     void forget(long long rid) {   // (the request is over: a late STOP of it changes nothing)
         std::lock_guard<std::mutex> lk(mu);
         stop_rids.erase(std::remove(stop_rids.begin(), stop_rids.end(), rid), stop_rids.end());
+        replies.erase(rid);
     }
     // the next line if one is waiting (false: none now) - the several-conversation loop reads between its steps
     bool poll(std::string& l, bool& end) {
@@ -198,6 +222,12 @@ struct Lines {
                     continue;
                 }
                 if (l == "QUIT") stop.store(true), stop_all.store(true);
+                long long mrid = 0;
+                if (strata::ds4::mask::reply_rid(l, mrid)) {
+                    replies[mrid] = l;
+                    cv.notify_all();
+                    continue;
+                }
                 q.push_back(l);
                 cv.notify_all();
             }
@@ -296,9 +326,12 @@ static unsigned long long rt_seq() {
 #endif
 }
 static double rt_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// `cut` >= 0: no draft at or past that token is verified (a masked request before its mask starts); `pick`: called
+// after the step and before the pick (a masked request: its mask), false ends the round with `err`
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           int& accepted, std::string& err, float cum_min = -1.0f, int cut = -1,
+           const std::function<bool()>& pick = {}) {
     out.clear();
     offered = accepted = 0;
     if (spec && room > 1 && m.draft_block() > 0) {
@@ -322,6 +355,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         while (keep < (int) drafts.size() && keep < room - 1 && keep < g_spec_depth && conf[(size_t) keep] >= conf_min &&
                (cum *= conf[(size_t) keep]) >= cum_min)
             ++keep;
+        keep = strata::ds4::mask::keep_before(drafts.data(), keep, cut);
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
@@ -347,7 +381,9 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     const double rt2 = rt_now();
     const unsigned long long rs2 = rt_seq();
     if (!m.step(tok, true, err)) return false;
+    if (pick && !pick()) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
+    m.set_mask(nullptr, 0);
     g_rt.step += rt_now() - rt2;
     g_rt.step_d += rt_seq() - rs2;
     ++g_rt.steps;
@@ -379,6 +415,10 @@ struct Req {
     // keep=0: the request reuses nothing kept and leaves nothing behind - no conversation set aside, no shared start,
     // no restore point, no picture's rows; its state in the model is dropped when it ends
     bool keep = true;
+    // mask=1: the server's JSON grammar picks the answer's tokens (ds4_mask.hpp); mask_after=<id>: from the token after
+    // that one on (</think>), -1 from the first
+    bool mask = false;
+    int mask_after = -1;
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
 };
@@ -569,6 +609,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "rid") r.rid = std::atoll(v.c_str());
         else if (k == "scope") r.scope = v;
         else if (k == "keep") r.keep = std::atoi(v.c_str()) != 0;
+        else if (k == "mask") r.mask = std::atoi(v.c_str()) != 0;
+        else if (k == "mask_after") r.mask_after = std::atoi(v.c_str());
     }
     if (!r.keep) {   // (keep=0: no restore point or shared start is kept for it)
         r.marks.clear();
@@ -577,6 +619,35 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     }
     // (a scope the engine could not keep is refused: read as no scope, it would join the requests that name none)
     return !r.ids.empty() && (!geni || !r.file.empty()) && strata::ds4::slotmeta::scope_ok(r.scope);
+}
+
+// A masked request's next pick (ds4_mask.hpp): `MQ <rid>` written before the model's step, so the server's answer is
+// on its way while the step runs; mask_take() then reads it (at most kMaskWaitMs) and sets the mask for the pick.  MF,
+// a reply the engine cannot use, or no reply in time: no mask for the rest of the request (the server's validation of
+// the answer still decides).  false: the request was stopped (or the input ended) while it waited.
+constexpr int kMaskWaitMs = 30000;
+void mask_ask(long long rid) {
+    std::printf("MQ %lld\n", rid);
+    std::fflush(stdout);
+}
+bool mask_take(strata::ds4::Model& m, Lines& in, long long rid, strata::ds4::mask::State& ms) {
+    std::string line, why;
+    const int got = in.reply_for(rid, line, kMaskWaitMs);
+    if (got < 0) return false;
+    bool free = false;
+    std::vector<uint32_t> words;
+    if (got == 0) why = "no mask reply in time";
+    else if (strata::ds4::mask::parse_reply(line, free, words, why)) {
+        if (free) {   // (MF: the server let go of this answer's grammar)
+            ms.free = true;
+            return true;
+        }
+        if (m.set_mask(words.data(), (int) words.size())) return true;
+        why = "the mask could not be set";
+    }
+    std::fprintf(stderr, "ds4 serve: request %lld: %s; the rest of its answer is not masked\n", rid, why.c_str());
+    ms.free = true;
+    return true;
 }
 
 int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
@@ -1634,7 +1705,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         m.set_penalties(r.pen_n < 0 ? INT_MAX : r.pen_n,
                         std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f,
                         std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f, std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
+        strata::ds4::mask::State ms;   // (mask=1: the server's grammar picks among the answer's tokens)
+        ms.begin(r.mask, r.mask_after);
+        in.drop_reply(r.rid);
+        if (ms.active()) {
+            mask_ask(r.rid);
+            mask_take(m, in, r.rid, ms);   // (stopped while it waited: the loop below ends the request first)
+        }
         int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+        m.set_mask(nullptr, 0);
         std::vector<int> got;
         // STAT for the Monitor every 8 tokens and at the end, over this answer so far: the GLM engine's keys (speed, the
         // VRAM hit, promotions a token) and DeepSeek's own - experts a token on the CPU lane, MB a token the storage
@@ -1671,6 +1750,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 break;
             }
             std::printf("T %d\n", tok);
+            ms.wrote(tok);
             ++produced;
             if (produced % 8 == 0) stat_line();
             std::fflush(stdout);
@@ -1686,10 +1766,26 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
-                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                // (a masked pick has no drafts: the server's mask is for the one token after the step)
+                const bool masked = ms.active();
+                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool && !masked;
+                bool waited_out = false;
+                std::function<bool()> pick;
+                if (masked) {
+                    mask_ask(r.rid);
+                    pick = [&] {
+                        if (mask_take(m, in, r.rid, ms)) return true;
+                        waited_out = true;
+                        return false;
+                    };
+                }
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum)) {
+                           off, acc, err, r.cum, ms.cut(), pick)) {
+                    if (waited_out) {   // (stopped while it waited for its mask)
+                        finish = "cancel";
+                        break;
+                    }
                     if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
@@ -1756,6 +1852,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
+            strata::ds4::mask::State ms;      // mask=1: the server's grammar picks among its answer's tokens
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -1884,6 +1981,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     break;
                 }
                 std::printf("T %lld %d\n", a.r.rid, a.tok);
+                a.ms.wrote(a.tok);
                 ++a.produced;
                 ++busy_n;
                 bool eos_tok = false;
@@ -1919,10 +2017,21 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
             penalties(a.r);
             int off = 0, acc = 0;
-            const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+            const bool masked = a.ms.active();   // (a masked pick has no drafts)
+            const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && !masked;
+            bool waited_out = false;
+            std::function<bool()> pick;
+            if (masked) {
+                mask_ask(a.r.rid);
+                pick = [&] {
+                    if (mask_take(m, in, a.r.rid, a.ms)) return true;
+                    waited_out = true;
+                    return false;
+                };
+            }
             if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
-                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, a.ms.cut(), pick)) {
+                if (!waited_out) std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;
             } else {
@@ -1955,7 +2064,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 Act& a = *need[(size_t) i];
                 int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
                 rooms[(size_t) i] = room = std::min(room, share);
-                if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && room > 1 && m.draft_block() > 0)) continue;
+                if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && !a.ms.active() && room > 1 &&
+                      m.draft_block() > 0))
+                    continue;
                 tried[(size_t) i] = 1;
                 dsv.push_back(a.seq);
                 dys.push_back(a.tok);
@@ -1991,9 +2102,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 while (keep < (int) d.size() && keep < room - 1 && keep < g_spec_depth && conf[(size_t) keep] >= cmin &&
                        (cum *= conf[(size_t) keep]) >= cum_min)
                     ++keep;
+                keep = strata::ds4::mask::keep_before(d.data(), keep, a.ms.cut());
                 d.resize((size_t) keep);
                 any = any || keep > 0;
             }
+            // the masked ones' MQ before the step: the server's answers come while the model runs
+            if (!failed)
+                for (Act* a : need)
+                    if (a->ms.active()) mask_ask(a->r.rid);
             if (failed) cancel_all();
             else if (!any) {
                 std::vector<int> sv, tv;
@@ -2006,9 +2122,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     for (int i = 0; i < nn; ++i) {
                         Act& a = *need[(size_t) i];
                         penalties(a.r);
+                        const bool waited_out = a.ms.active() && !mask_take(m, in, a.r.rid, a.ms);
                         a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                                a.counter++);
+                        m.set_mask(nullptr, 0);
                         a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                        if (waited_out) {   // (stopped while it waited for its mask)
+                            a.finish = "cancel";
+                            a.done = true;
+                        }
                     }
             } else {
                 std::vector<std::vector<int>> rows((size_t) nn);
@@ -2028,8 +2150,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         const std::vector<int>& d = drafts[(size_t) i];
                         penalties(a.r);
                         int acc = 0, next = -1;
-                        if (!m.verify_multi(i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter,
-                                            acc, next, err)) {
+                        // (a masked one has no drafts: its window is one row, and the mask is for it)
+                        const bool waited_out = a.ms.active() && !mask_take(m, in, a.r.rid, a.ms);
+                        const bool verified = m.verify_multi(i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
+                                                             a.r.seed, a.counter, acc, next, err);
+                        m.set_mask(nullptr, 0);
+                        if (!verified) {
                             cancel_all();
                             break;
                         }
@@ -2042,6 +2168,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         std::reverse(a.got.begin(), a.got.end());
                         a.tok = a.got.back();
                         a.got.pop_back();
+                        if (waited_out) {   // (stopped while it waited for its mask)
+                            a.finish = "cancel";
+                            a.done = true;
+                        }
                     }
             }
         }
@@ -2053,7 +2183,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a.t1 = now_ms();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             penalties(a.r);
+            if (a.ms.active()) {
+                mask_ask(a.r.rid);
+                mask_take(m, in, a.r.rid, a.ms);   // (stopped while it waited: its next turn ends it first)
+            }
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
+            m.set_mask(nullptr, 0);
         };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
@@ -2098,6 +2233,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout);
                 return;
             }
+            a->ms.begin(r.mask, r.mask_after);
+            in.drop_reply(r.rid);
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else an empty one, else the least recently used
             if (cache_ttl_s > 0) expire_all();   // (nothing past its time is reused)

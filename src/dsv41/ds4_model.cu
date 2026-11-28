@@ -1209,6 +1209,37 @@ struct Model::Impl {
     static constexpr int kPenCap = 4096;
     int32_t* h_pen = nullptr;
     int32_t* d_pen = nullptr;
+    // the server's token mask for the next pick (Model::set_mask): a bias on the head device, 0 for an allowed token
+    // and -1e30 for the rest, added to the pick's logits before its chain (the sampler's logit_bias)
+    bool mask_on = false;
+    float* h_mask = nullptr;
+    float* d_mask = nullptr;
+    const float* mask_bias(const float* other = nullptr) const { return other != nullptr ? other : mask_on ? d_mask : nullptr; }
+    bool set_mask(const uint32_t* words, int n_words) {
+        mask_on = false;
+        if (words == nullptr || n_words <= 0) return true;
+        Dev& d = devs[(size_t) head_dev];
+        std::string e;
+        if (d_mask == nullptr && (!halloc(h_mask, (size_t) g.vocab, e) || !dalloc(d, d_mask, (size_t) g.vocab, e))) {
+            std::fprintf(stderr, "ds4: the token mask: %s\n", e.c_str());
+            d_mask = nullptr;
+            return false;
+        }
+        for (int v = 0; v < g.vocab; ++v) {
+            const int w = v >> 5;
+            h_mask[v] = w < n_words && ((words[w] >> (v & 31)) & 1u) != 0u ? 0.0f : -1e30f;
+        }
+        cudaSetDevice(d.id);
+        // (the copy is on the pick's stream, and every pick waits for its stream before it returns: the next mask
+        //  never overwrites this one's host rows while they are still being copied)
+        if (cudaMemcpyAsync(d_mask, h_mask, (size_t) g.vocab * sizeof(float), cudaMemcpyHostToDevice, d.st) !=
+            cudaSuccess) {
+            std::fprintf(stderr, "ds4: the token mask could not be copied to the GPU\n");
+            return false;
+        }
+        mask_on = true;
+        return true;
+    }
     // (tests) DS4_DSPARK_SAMPLE=1: a sampled request's drafts drawn from the drafter's distribution through the
     // request's chain, as DeepSeek's reference does (else its argmax: the same acceptance on Uranus, 31-32% of 5
     // drafts a round either way); DS4_DSPARK_QTEMP=f: those draws at f x the request's temperature (any q keeps the
@@ -11460,7 +11491,7 @@ struct Model::Impl {
         sp.min_p = min_p;
         sp.seed = seed;
         sp.counter = counter;
-        sp.logit_bias = bias;
+        sp.logit_bias = mask_bias(bias);
         int h = 0;
         const int* hr = pen_rows(hist_end, 1, sp, h);
         strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
@@ -14710,6 +14741,7 @@ struct Model::Impl {
         sp.min_p = min_p;
         sp.seed = seed;
         sp.counter = counter;
+        sp.logit_bias = mask_bias();
         int h = 0;
         const int* hr = pen_rows((int64_t) toks.size(), 1, sp, h);   // (the last fed token's row: every token consumed)
         strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, hr, h,
@@ -14893,11 +14925,15 @@ struct Model::Impl {
         cudaSetDevice(hd.id);
         const float* lg = hd.logits + (size_t) r.r0 * V;
         int m = 0;
+        // (a masked pick is a window of one row: the serve loop verifies no drafts for a masked request)
+        const float* row_mask = n == 0 ? mask_bias() : nullptr;
+        if (mask_on && n > 0) std::fprintf(stderr, "ds4: a token mask with %d drafts: the window is verified without it\n", n);
         // (penalties: row t counts the tokens up to its own position - y and the drafts before it, q.toks[0 .. p0 + 1 + t))
         if (temperature <= 0.0f) {
             strata::dsv41k::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
+            sp.logit_bias = row_mask;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
             strata::dsv41k::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
@@ -14940,6 +14976,7 @@ struct Model::Impl {
             if (m < n) next = h_idx[m];
             else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
                 sp.counter = counter + (uint64_t) n;
+                sp.logit_bias = row_mask;
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
                 strata::dsv41k::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
@@ -15019,6 +15056,7 @@ struct Model::Impl {
         sp.min_p = min_p;
         sp.seed = seed;
         sp.counter = counter;
+        sp.logit_bias = mask_bias();
         const std::vector<int32_t>& hist = seq_tokens(mrows[(size_t) row]);
         int h = 0;
         const int* hr = pen_rows((int64_t) hist.size(), 1, sp, h, &hist);
@@ -15197,6 +15235,7 @@ void Model::begin_request() { p_->begin_request(); }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample(t, tp, tk, mp, seed, counter);
 }
+bool Model::set_mask(const uint32_t* words, int n_words) { return p_->set_mask(words, n_words); }
 void Model::set_penalties(int last_n, float repeat, float freq, float present) {
     const bool on = last_n > 0 && (repeat != 1.0f || freq != 0.0f || present != 0.0f);
     p_->pen_n = on ? last_n : 0;
