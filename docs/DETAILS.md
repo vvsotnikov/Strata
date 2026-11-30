@@ -504,7 +504,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
-| `image_files`, `image_urls` | off | `true` lets a request name an image by local file path (`image_files`) or by `http(s)` URL (`image_urls`). Off, only `data:` images are taken. See [Sending a picture](#sending-a-picture). |
+| `image_files`, `image_urls` | off | `true` lets a request name an image by local file path (`image_files`, read from the server's disk) or by `http(s)` URL (`image_urls`, downloaded from the server's own network). Off, only `data:` images are taken. See [Sending a picture](#sending-a-picture). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
 
@@ -1019,9 +1019,13 @@ On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU en
 ### Sending a picture
 
 Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part with a `data:`
-URL. An `http(s)://` URL or a local file path works only when the config allows it: `"image_urls": true` makes the server
-fetch the URL itself, and `"image_files": true` makes it read the file from its own disk. Both are off by default. Any other
+URL. An `http(s)://` URL or a local file path works only when the config allows it. Both are off by default, and any other
 source gets the same 400.
+- `"image_urls": true`: the server downloads the URL itself, from its own network. That includes addresses only it can reach,
+  such as other machines on its network and services on localhost. It follows redirects only to `http(s)` addresses.
+- `"image_files": true`: the server reads the file from its own disk, any file it can read.
+
+Turn them on only when every client that can reach the server is trusted.
 
 ```python
 import base64

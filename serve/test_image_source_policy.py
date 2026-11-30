@@ -158,6 +158,43 @@ class ImageSourcePolicy(unittest.TestCase):
             self.assertEqual(answers[1], answers[2])
         self.assertEqual(self.vision.got, [])
 
+    def test_an_allowed_url_follows_redirects_only_to_http_addresses(self):
+        import http.server
+        import threading
+
+        class Redirects(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                target = {"/to-http": "/picture", "/to-ftp": "ftp://127.0.0.1:9/x.png",
+                          "/to-file": "file://" + str(here)}.get(self.path)
+                if target is not None:
+                    self.send_response(302)
+                    self.send_header("Location", target)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b"the picture")
+
+        here = self.file
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirects)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        self.assertEqual(server.Vision.download(base + "/to-http"), b"the picture")
+        with mock.patch.object(server.urllib.request.FTPHandler, "ftp_open") as ftp, \
+                mock.patch.object(server.urllib.request.FileHandler, "file_open") as file:
+            for path, why in (("/to-ftp", "a redirect to an address that is not http"),     # urllib alone follows it
+                              ("/to-file", "is not allowed")):                              # urllib refuses this one
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "could not be read: .*" + why):
+                    server.Vision.download(base + path)
+        ftp.assert_not_called()
+        file.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

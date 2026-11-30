@@ -50,6 +50,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from http.client import HTTPException
@@ -3431,6 +3432,15 @@ def vision_start_error(line: str, log=None, code: int | None = None, waited: flo
     return msg
 
 
+class HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """An image URL's redirects are followed only to http(s) addresses (urllib's own handler also follows ftp://)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme.lower() not in ("http", "https"):
+            raise urllib.error.HTTPError(newurl, code, "a redirect to an address that is not http(s)", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
@@ -3650,7 +3660,8 @@ class Vision:
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with urllib.request.build_opener(HttpOnlyRedirects).open(
+                    urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
@@ -10590,7 +10601,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.image_files = cfg.get("image_files") is True
     svc.image_urls = cfg.get("image_urls") is True
     if svc.image_files or svc.image_urls:
-        on = [w for w, k in (("local files are read", svc.image_files), ("http(s) URLs are fetched", svc.image_urls)) if k]
+        on = [w for w, k in (("local files are read from this machine's disk", svc.image_files),
+                             ("http(s) URLs are fetched from this machine's network", svc.image_urls)) if k]
         print(f"[strata] images: {' and '.join(on)} (image_files / image_urls in the config)", flush=True)
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
