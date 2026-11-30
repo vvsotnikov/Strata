@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def tool_turn():
     return [{"role": "user", "content": "look at it"},
-            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "x.png"}]}]
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "data:image/png;base64,eA=="}]}]
 
 
 class FailingStart(ElasticVision):

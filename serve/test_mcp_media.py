@@ -157,12 +157,16 @@ class HistoryReferences(unittest.TestCase):
             with patch.object(svc, '_note_unreadable_tool_images', return_value={}):
                 with self.assertRaisesRegex(ValueError, 'without the vision encoder'):
                     svc.prepare(message, [], {}, 16)
-            self.assertEqual(images_of(message), [str(Path(tmp) / name)])
+            # the server's own cached file goes on as its bytes, never as a path a reader would open
+            data = base64.b64encode((Path(tmp) / name).read_bytes()).decode()
+            self.assertEqual(images_of(message), [f"data:image/{name.rsplit('.', 1)[1].replace('jpg', 'jpeg')};base64,{data}"])
 
     def test_mixed_missing_and_valid_pictures_keeps_valid_vision(self):
         with tempfile.TemporaryDirectory() as tmp:
             media = cache_images({'content': [image()]}, tmp)[0]
-            source = str(Path(tmp) / media['url'].split('/')[-1])
+            name = media['url'].split('/')[-1]
+            source = (f"data:image/{name.rsplit('.', 1)[1].replace('jpg', 'jpeg')};base64,"
+                      f"{base64.b64encode((Path(tmp) / name).read_bytes()).decode()}")
             rows = Path(tmp) / 'img.sve'
             rows.write_bytes(b'rows')
             class Vision:

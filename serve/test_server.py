@@ -385,6 +385,7 @@ class ImageMarkers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
                           vision=self.FakeVision(d))
+            svc.image_files = True  # (pictures named by file name: image_files on)
             pad = tok.encode("<|image_pad|>", parse_special=True)[0]
             for text in ("the docs say <|image_pad|> marks an image", "plain"):
                 with self.subTest(text=text):
@@ -409,6 +410,7 @@ class ImageMarkers(unittest.TestCase):
                     return p, 3
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
                           vision=Keyed(d))
+            svc.image_files = True  # (pictures named by file name: image_files on)
             msgs = [{"role": "user", "content": [{"type": "image", "source": "b.png"}, {"type": "text", "text": "and"},
                                                  {"type": "image", "source": "a.png"}]}]
             svc.prepare(msgs, None, {})
@@ -476,6 +478,7 @@ class ImageMarkers(unittest.TestCase):
                         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [url]}]}]
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
                           vision=self.FakeVision(d))
+            svc.image_urls = True                       # (a picture named by URL: image_urls on)
             m, _, _ = anthropic_to_messages({"messages": url_msgs})
             with mock.patch.object(server.Vision, "download", return_value=b"the picture") as dl:
                 ids, _, _ = svc.prepare(m, None, {})
@@ -514,6 +517,7 @@ class ImageMarkers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
                           vision=TwoPictures(d))
+            svc.image_files = True  # (pictures named by file name: image_files on)
             pictures = [{"type": "image", "source": "a.png"}, {"type": "text", "text": "and"},
                         {"type": "image", "source": "b.png"}]
             tools = [{"name": "read", "description": quoted, "parameters": {}}]
@@ -5655,6 +5659,7 @@ class ImageSources(unittest.TestCase):
             vision = self.Vision(d)
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
                           vision=vision)
+            svc.image_files = svc.image_urls = True     # (both kinds of source on: what follows when they are)
             held = []
 
             def download(url):
@@ -5675,6 +5680,7 @@ class ImageSources(unittest.TestCase):
             vision = self.Vision(d)
             svc = Service(MockEngine(tok, "</think>\n\nok", max_context=CTX), tok,
                           ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
+            svc.image_files = True                      # (files on: even then a page of another site cannot name one)
             httpd = serve(svc, port=0)
             host = f"127.0.0.1:{httpd.server_address[1]}"
 
@@ -6522,8 +6528,10 @@ class PrepareCancelled(unittest.TestCase):
 
     def make(self, d, vision):
         tok = ByteTokenizer()
-        return Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
-                       vision=vision(d))
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                      vision=vision(d))
+        svc.image_files = True                          # (pictures named by file name: image_files on)
+        return svc
 
     @staticmethod
     def msgs(n=2):

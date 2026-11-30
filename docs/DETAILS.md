@@ -504,6 +504,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
+| `image_files`, `image_urls` | off | `true` lets a request name an image by local file path (`image_files`) or by `http(s)` URL (`image_urls`). Off, only `data:` images are taken. See [Sending a picture](#sending-a-picture). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
 
@@ -1017,8 +1018,10 @@ On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU en
 
 ### Sending a picture
 
-Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
-`http(s)://` URL or a local file path).
+Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part with a `data:`
+URL. An `http(s)://` URL or a local file path works only when the config allows it: `"image_urls": true` makes the server
+fetch the URL itself, and `"image_files": true` makes it read the file from its own disk. Both are off by default. Any other
+source gets the same 400.
 
 ```python
 import base64
@@ -1031,7 +1034,7 @@ r = client.chat.completions.create(model="strata", messages=[{"role": "user", "c
 print(r.choices[0].message.content)
 ```
 
-Anthropic API: an `image` block with a `base64` (or `url`) source. JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last
+Anthropic API: an `image` block with a `base64` source (a `url` source with `"image_urls": true`). JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last
 ones are converted to PNG first). Chat apps with image upload work the same way.
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them

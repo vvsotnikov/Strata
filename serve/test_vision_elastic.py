@@ -15,7 +15,7 @@ from serve.server import ByteTokenizer, EngineDied, Service, Vision
 from serve.test_vram import VramEngine
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = {"type": "image", "source": "x.png"}
+IMAGE = {"type": "image", "source": "data:image/png;base64,eA=="}   # (the stand-in never reads it)
 
 
 class ElasticVision:
