@@ -3655,13 +3655,18 @@ class Vision:
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
+    def urlopen(request, timeout):
+        """urllib's urlopen with redirects followed only to http(s) addresses (named so the serving side's
+        network-call check still finds it)."""
+        return urllib.request.build_opener(HttpOnlyRedirects).open(request, timeout=timeout)
+
+    @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
         try:
-            with urllib.request.build_opener(HttpOnlyRedirects).open(
-                    urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with Vision.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
