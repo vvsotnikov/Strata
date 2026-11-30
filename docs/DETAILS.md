@@ -546,14 +546,26 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
-  decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
+  work and remote ones are refused. The schema goes into the prompt and the server validates the answer, with one
+  generation per request. On the DeepSeek-V4.1 engine with the Python package `llguidance` installed, each token of the
+  answer is also picked among the tokens the schema allows (constrained decoding; the thinking stays free). A schema
+  llguidance cannot compile is served without that, as are all requests on the other engines. `jsonschema` is used
+  when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
   `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
   An answer cut short (`max_tokens`, a full context, or the repeat stop) is not checked: it comes back as written, with
   `finish_reason: "length"` and its usage, as OpenAI returns it (streamed: the last chunk says `"length"`). On
   `/v1/responses` it ends `incomplete` with `incomplete_details.reason: "max_output_tokens"`.
-  Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
+  Streaming: an answer written under its mask streams as it is written, in the model's own spelling (`", "` and `": "`
+  between items, up to four whitespace characters before it), and is validated at its end. If that check fails (a stop
+  string cut the answer, or it breaks a schema rule the mask cannot express), the stream ends with the
+  `structured_output_failed` error instead of the finish chunk; what was sent stays sent. An answer that is not masked is
+  held, and its content is sent only after validation, as compact JSON. If the mask is given up partway (the engine had
+  no mask reply in time, for example), the masked start has gone out and the rest is held: it goes out, as written (with
+  `repair_latex_escapes`, repaired), only when the whole answer passes validation and the rest completes that JSON. The
+  thinking and the answer never share a chunk; the thinking comes first. `/v1/status.structured_output` says whether
+  answers are masked (`constrained_decoding`, and `method` is then `grammar`) and held (`stream_buffered`). Math answers
+  often hold LaTeX such as `\alpha`, which is
   not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
   only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.
   Valid output is never touched. `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` are valid JSON, so they stay: a `\beta` beside a `\alpha`
@@ -581,8 +593,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `bytes`, `top_logprobs`); with thinking on, the thinking's entries come under `reasoning_content` instead. The
   tokens, joined, spell the reply exactly (a character split across two tokens lands in the one that finishes it).
   A reply is bounded by `max_tokens` -- or by the rest of the context when it is not sent -- and by no cap of our
-  own, as on OpenAI and vLLM, neither of which ties a length limit to logprobs. A reply that is not streamed, or
-  that answers a `json_schema` (buffered to be validated), does hold every entry until it ends, so a long one holds
+  own, as on OpenAI and vLLM, neither of which ties a length limit to logprobs. A reply that is not streamed, or a
+  streamed `json_schema` answer that is held to be validated, does hold every entry until it ends, so a long one holds
   a lot of them; a streamed reply hands each entry out with its chunk and keeps none. `"allowed_token_ids": [ids]`
   keeps only those ids in `top_logprobs`, most likely first, renormalised to sum to 1; the chosen token is one of
   them when it was named (vLLM's field, but vLLM masks generation with it, while here it filters what is reported,
@@ -890,7 +902,7 @@ endpoints are refused with an error that says so.
 | `tool_choice` | `"none"` hides the tools; anything else lets the model choose (it cannot be forced) |
 | `reasoning.effort` | `none`/`minimal`, `low`, `medium`, `high`/`xhigh`; without it the config's `reasoning_effort`, else the model's default |
 | `max_output_tokens` | The output cap, thinking included. Running out ends the response `incomplete`. `0` and `-1` (or leaving it out) mean no cap, as for `max_tokens`; anything below `-1` is a 400 |
-| `text.format` | `json_schema` and `json_object` use the JSON formats above (checked, not constrained) |
+| `text.format` | `json_schema` and `json_object` use the JSON formats above (masked as there when the request has no tools; the answer is held until it is checked, also when streamed) |
 | `client_metadata["x-codex-turn-metadata"]` thread-title request | Opt-in `"codex_thread_titles": true`: answered without the engine as `{"title": "<the user's line, cut to 36 characters>"}` so the conversation keeps the prompt cache |
 
 The final event (`response.completed` or `response.incomplete`) and a non-streaming reply carry the same top-level `timings` object as

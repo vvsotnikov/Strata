@@ -85,6 +85,9 @@ class Structured(unittest.TestCase):
         self.assertEqual(json.loads(content), STORY)
         self.assertIn("reasoning_content", raw)
         self.assertIn("data: [DONE]", raw)
+        # held until checked, then the thinking and the answer in chunks of their own, the thinking first
+        fields = [sorted(k for k, v in c["choices"][0]["delta"].items() if v) for c in chunks]
+        self.assertEqual(fields, [["role"], ["reasoning_content"], ["content"], []])
 
     @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_invalid_generation_is_an_error_and_never_streams_content(self):
