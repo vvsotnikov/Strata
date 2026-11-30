@@ -42,6 +42,8 @@ class RecordingEngine(MockEngine):
 
 
 class MaxTokens(unittest.TestCase):
+    MARGIN = CTX_SLACK      # a MockEngine names no margin: the generic engine's
+
     @classmethod
     def setUpClass(cls):
         tok = ByteTokenizer()
@@ -123,7 +125,7 @@ class MaxTokens(unittest.TestCase):
                 with self.subTest(api=api, budget=budget):
                     s, b, pt, ct = self.call(api, **budget)
                     self.assertEqual(s, 200, b)
-                    self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+                    self.assertEqual(self.engine.last_max_new, CTX - self.MARGIN - pt)
                     self.assertGreater(ct, 1024)          # the whole answer, not cut at the old 1024 fallback
 
     def test_explicit_budget_is_honoured(self):
@@ -154,18 +156,18 @@ class MaxTokens(unittest.TestCase):
 
     def test_explicit_budget_over_the_context_is_shortened_to_the_room_left(self):
         # Claude Code asks for max_tokens 32000 on every request: a prompt that fits must be answered, with the output
-        # cap cut to what the context has left (less CTX_SLACK), not refused.
+        # cap cut to what the context has left (less the engine's margin), not refused.
         for api in ("openai", "anthropic", "responses"):
             with self.subTest(api=api):
                 s, b, pt, ct = self.call_any(api, max_tokens=CTX)
                 self.assertEqual(s, 200, b)
-                self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
-                self.assertLessEqual(pt + ct, CTX - CTX_SLACK)
+                self.assertEqual(self.engine.last_max_new, CTX - self.MARGIN - pt)
+                self.assertLessEqual(pt + ct, CTX - self.MARGIN)
 
     def test_budget_that_fits_exactly_or_less_is_untouched(self):
         for api in ("openai", "anthropic", "responses"):
             _, _, pt, _ = self.call_any(api, max_tokens=1)
-            room = CTX - CTX_SLACK - pt
+            room = CTX - self.MARGIN - pt
             for budget in (50, room):
                 with self.subTest(api=api, budget=budget):
                     s, b, _, _ = self.call_any(api, max_tokens=budget)
@@ -197,7 +199,7 @@ class MaxTokens(unittest.TestCase):
                 with contextlib.redirect_stdout(out):
                     s, b, pt, _ = self.call_any(api, max_tokens=CTX)
                 self.assertEqual(s, 200, b)
-                room = CTX - CTX_SLACK - pt
+                room = CTX - self.MARGIN - pt
                 text = out.getvalue()
                 self.assertIn(f"shortened to {room}", text)
                 if api != "anthropic":          # Anthropic thinks only when asked (#278)
@@ -224,13 +226,13 @@ class MaxTokens(unittest.TestCase):
             _, _, pa, _ = self.call(api, max_tokens=1)
             over = pa - pt0                          # the Anthropic template may differ slightly
             with self.subTest(api=api, room=5):     # a few tokens left: the budget is exactly those
-                text = "y" * (CTX - CTX_SLACK - overhead - over - 5)
+                text = "y" * (CTX - self.MARGIN - overhead - over - 5)
                 s, b, pt, ct = self.call(api, text=text, max_tokens=-1)
                 self.assertEqual(s, 200, b)
                 self.assertEqual(self.engine.last_max_new, 5)
                 self.assertEqual(ct, 5)
             with self.subTest(api=api, room=0):     # nothing left: rejected, not truncated
-                text = "y" * (CTX - CTX_SLACK - overhead - over)
+                text = "y" * (CTX - self.MARGIN - overhead - over)
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
                 self.assertIn("no room to answer", b["error"]["message"])
@@ -245,13 +247,14 @@ class MaxTokens(unittest.TestCase):
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out):
                         _, _, pt, _ = self.call(api, max_tokens=-1)
-                    self.assertIn(f"max_new={CTX - CTX_SLACK - pt} ", out.getvalue())
+                    self.assertIn(f"max_new={CTX - self.MARGIN - pt} ", out.getvalue())
         finally:
             del os.environ["STRATA_DEBUG"]
 
 
 class FitMaxTokens(unittest.TestCase):
     """PR #24: --fit-max-tokens clamps an explicit budget that overshoots the context instead of a 400."""
+    MARGIN = CTX_SLACK
 
     @classmethod
     def setUpClass(cls):
@@ -274,7 +277,7 @@ class FitMaxTokens(unittest.TestCase):
             with self.subTest(api=api):
                 s, b, pt, ct = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 200, b)
-                self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+                self.assertEqual(self.engine.last_max_new, CTX - self.MARGIN - pt)
 
     def test_a_budget_that_fits_is_unchanged(self):
         s, b, _, ct = self.call("openai", max_tokens=50)
@@ -284,9 +287,28 @@ class FitMaxTokens(unittest.TestCase):
     def test_no_room_is_still_a_400(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)
         overhead = pt0 - len("hi")
-        s, b, _, _ = self.call("openai", text="y" * (CTX - CTX_SLACK - overhead), max_tokens=100)
+        s, b, _, _ = self.call("openai", text="y" * (CTX - self.MARGIN - overhead), max_tokens=100)
         self.assertEqual(s, 400, b)
         self.assertIn("no room to answer", b["error"]["message"])
+
+
+class DeepSeekMaxTokens(MaxTokens):
+    """MaxTokens with the DeepSeek engine's margin (0): a budget, shortened or not, may fill the whole context."""
+    MARGIN = 0
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.engine.ctx_margin = 0
+
+
+class DeepSeekFitMaxTokens(FitMaxTokens):
+    MARGIN = 0
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.engine.ctx_margin = 0
 
 
 class VisionTempFiles(unittest.TestCase):
