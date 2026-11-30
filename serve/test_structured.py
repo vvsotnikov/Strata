@@ -108,7 +108,10 @@ class Structured(unittest.TestCase):
         # #762: the JSON object is taken out of a code fence or the prose around it (the object itself stays strict)
         for script in ('```json\n{}\n```', 'Here it is: {"answer":4} - done'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
-        self.assertEqual(self.chat('{"answer":4}', response_format=fmt, max_tokens=5)[0], 502)
+        # cut by max_tokens: the words so far, as OpenAI returns them (not checked, so not a 502)
+        code, reply = self.chat('{"answer":4}', response_format=fmt, max_tokens=5)
+        self.assertEqual((code, reply["choices"][0]["finish_reason"]), (200, "length"))
+        self.assertEqual(reply["choices"][0]["message"]["content"], '{"ans')
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
@@ -128,7 +131,56 @@ class Structured(unittest.TestCase):
         fmt = {"type": "json_object", "repair_latex_escapes": True}
         for script in ('[]', r'{"x":NaN}', r'{"a":"\alpha","a":2}', 'no json at all', r'{"x":"\alpha'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 502, script)
-        self.assertEqual(self.chat(r'{"answer":"\alpha"}', response_format=fmt, max_tokens=5)[0], 502)
+        # an answer cut short is not checked, so not repaired either: it comes back as written
+        code, reply = self.chat(r'{"answer":"\alpha"}', response_format=fmt, max_tokens=13)
+        self.assertEqual((code, reply["choices"][0]["finish_reason"]), (200, "length"))
+        self.assertEqual(reply["choices"][0]["message"]["content"], r'{"answer":"\a')
+
+    def test_an_answer_cut_short_is_returned_as_written_on_every_api(self):
+        # as OpenAI answers it: the words so far, finish "length" (Anthropic: max_tokens, Responses: incomplete), the
+        # usage as for any answer.  A schema the server cannot use is still a 400, cut or not.
+        cut = json.dumps(STORY)[:20]
+        fmt = {"type": "json_object"}
+        for rf in (FORMAT, fmt):
+            with self.subTest(format=rf["type"]):
+                code, reply = self.chat(response_format=rf, max_tokens=20)
+                self.assertEqual(code, 200, reply)
+                choice = reply["choices"][0]
+                self.assertEqual((choice["finish_reason"], choice["message"]["content"]), ("length", cut))
+                self.assertEqual(reply["usage"]["completion_tokens"], 20)
+                code, raw = self.chat(response_format=rf, max_tokens=20, stream=True,
+                                      stream_options={"include_usage": True})
+                chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                self.assertEqual(code, 200)
+                self.assertNotIn("error", raw)
+                self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in chunks), cut)
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
+                self.assertEqual(chunks[-1]["usage"]["completion_tokens"], 20)
+                self.assertTrue(raw.rstrip().endswith("data: [DONE]"))
+        # /v1/messages reads no JSON format of its own: a cut answer ends max_tokens there with or without one
+        for extra in ({}, {"response_format": fmt},
+                      {"output_format": {"type": "json_schema", "schema": STORY_SCHEMA}}):
+            with self.subTest(messages=sorted(extra)):
+                body = {"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"},
+                        "messages": [{"role": "user", "content": "Photobooth. 15 seconds."}], **extra}
+                code, reply = self.request("/v1/messages", body)
+                self.assertEqual((code, reply["stop_reason"]), (200, "max_tokens"), reply)
+                self.assertEqual(reply["content"][-1]["text"], cut)
+                self.assertEqual(reply["usage"]["output_tokens"], 20)
+                code, raw = self.request("/v1/messages", {**body, "stream": True})
+                events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                end = [e for e in events if e["type"] == "message_delta"][-1]
+                self.assertEqual((end["delta"]["stop_reason"], end["usage"]["output_tokens"]), ("max_tokens", 20))
+        # /v1/responses (test_responses.py has the stream and the other cuts)
+        code, reply = self.request("/v1/responses", {"model": "m", "input": "Photobooth.", "max_output_tokens": 20,
+                                                      "reasoning": {"effort": "none"},
+                                                      "text": {"format": {"type": "json_object"}}})
+        self.assertEqual((code, reply["status"], reply["incomplete_details"]),
+                         (200, "incomplete", {"reason": "max_output_tokens"}))
+        self.assertEqual(reply["output"][-1]["content"][0]["text"], cut)
+        self.assertEqual(reply["usage"]["output_tokens"], 20)
+        bad = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "array"}}}
+        self.assertEqual(self.chat(response_format=bad, max_tokens=20)[0], 400)
 
     def test_latex_escape_repair_helper(self):
         fix = structured.repair_latex_escapes

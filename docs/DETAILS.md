@@ -550,6 +550,9 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
   `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
+  An answer cut short (`max_tokens`, a full context, or the repeat stop) is not checked: it comes back as written, with
+  `finish_reason: "length"` and its usage, as OpenAI returns it (streamed: the last chunk says `"length"`). On
+  `/v1/responses` it ends `incomplete` with `incomplete_details.reason: "max_output_tokens"`.
   Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
   not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
   only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.

@@ -577,12 +577,14 @@ class OverHttp(Server):
             self.assertLess(len(cut), 40, r)
             self.assert_cut_short(body, cut)
 
-    def test_chat_json_format_cut_is_still_502(self):
+    def test_chat_json_format_cut_ends_length_with_the_text_so_far(self):
+        # as OpenAI answers it, and as this route ends one incomplete (upstream kept the chat route at 502)
         self.say("{\"a\": \"bcdefghijklmnopqrstuvwxyz\"}")
         body = {"model": "m", "messages": [{"role": "user", "content": "json"}], "max_tokens": 8,
-                "response_format": {"type": "json_object"}}
+                "reasoning_effort": "none", "response_format": {"type": "json_object"}}
         code, r = self.post(body, path="/v1/chat/completions")
-        self.assertEqual((code, r["error"]["code"]), (502, "structured_output_failed"))
+        self.assertEqual((code, r["choices"][0]["finish_reason"]), (200, "length"))
+        self.assertEqual(r["choices"][0]["message"]["content"], "{\"a\": \"b")
 
     def test_monitor_and_status(self):
         self.svc.api_monitor = True

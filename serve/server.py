@@ -7631,7 +7631,9 @@ def _with_reasoning(lps: dict, entries: list) -> dict:
 
 
 def structured_chunks(chunks, validator):
-    """Buffer structured streams so a client never receives unvalidated content."""
+    """Buffer structured streams so a client never receives unvalidated content.  An answer cut short (finish
+    "length": the output limit, a full context, the repeat stop) is not checked: it goes out as written, with its
+    finish_reason and usage, as OpenAI returns one and as /v1/responses ends one incomplete."""
     buffered = []
     heartbeat = time.monotonic()
     try:
@@ -7644,6 +7646,9 @@ def structured_chunks(chunks, validator):
                 yield chunk if progress else None
         result = openai_collect(buffered)
         choice = result["choices"][0]
+        if choice["finish_reason"] == "length":
+            yield from buffered             # the chunks as a reply without a format has them
+            return
         content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
