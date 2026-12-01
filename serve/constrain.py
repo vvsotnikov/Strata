@@ -11,7 +11,8 @@ The thinking is free: a pass that starts inside the thinking is masked from the 
 mask_after=<id>), a pass whose prompt has closed it (thinking off, the budget's wrap-up, the close retry) from its first
 token.  Not masked: a request with tools (its turn may be a call), a schema llguidance refuses, and llguidance not
 installed.  The prompt directive and the validation after the turn (serve/structured.py) stay on for every answer,
-masked or not: the validation is the check that the mask and the schema agree.
+masked or not: the validation is the check that the mask and the schema agree.  A streamed answer streams while its
+mask holds (Spec.live) and is checked at its end; one that is not masked is held until it is checked.
 """
 from __future__ import annotations
 
@@ -169,9 +170,20 @@ class Spec:
         probe = _llg.LLMatcher(vocab.lltok, self.grammar, log_level=0)
         if probe.is_error():                 # (its message quotes the schema, which is the request's text)
             raise ValueError("llguidance could not compile the schema")
+        self.passes: list[Constraint] = []
 
     def for_pass(self, ids) -> "Constraint":
-        return Constraint(self, self.vocab.armed_at_start(ids, self.thinking))
+        c = Constraint(self, self.vocab.armed_at_start(ids, self.thinking))
+        self.passes.append(c)
+        return c
+
+    def live(self) -> bool:
+        """Whether the answer is being written under its mask now: the latest pass is in its answer, the engine has
+        asked for its mask, and no pass has let the mask go.  Asked by the request's thread, which reads a token only
+        after the pump fed it; plain attributes only, since the matcher belongs to the pump."""
+        if not self.passes or not self.passes[-1].armed or not self.passes[-1].masked:
+            return False
+        return all(p.failed is None and not p.freed for p in self.passes)
 
     def keys(self, c: "Constraint") -> str:
         """The GEN keys of a pass: masked from the first token, or from the token after </think>."""
@@ -187,6 +199,7 @@ class Constraint:
         self.m = _llg.LLMatcher(spec.vocab.lltok, spec.grammar, log_level=0)
         self.failed = None                   # why the mask was given up (the validation after the turn then decides)
         self.masked = 0                      # tokens answered with a mask (tests, the log)
+        self.freed = False                   # an MF went out: the engine masks nothing more of this pass
 
     def feed(self, t: int) -> None:
         """A token the engine wrote, in order."""
@@ -206,6 +219,7 @@ class Constraint:
             self.failed = "the engine asked for a mask before the answer began"
             note_once(f"constrained decoding: {self.failed}; the answer is validated after")
         if self.failed is not None or self.m.is_error():
+            self.freed = True
             return f"MF {rid}"
         self.masked += 1
         return f"MK {rid} " + base64.b64encode(self.m.compute_bitmask()).decode("ascii")

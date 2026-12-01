@@ -85,7 +85,8 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import (StructuredOutputError, prepare_format, validated_json, extract_json,  # noqa: E402
+                              repair_latex_escapes)
 from serve import constrain  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -6027,11 +6028,15 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.vision is not None
+        # as _with_constraint decides: a JSON answer here is masked (and streams) unless it has tools or a schema
+        # llguidance cannot compile
+        masks = self.family == "deepseek41" and hasattr(self.engine, "masks") and constrain.available()
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
-            "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+            "structured_output": {"formats": ["json_object", "json_schema"],
+                                  "method": "grammar" if masks else "prompt_and_validate",
+                                  "constrained_decoding": masks, "stream_buffered": not masks},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -6510,6 +6515,8 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         sampling = self._with_constraint(sampling, thinking, tools)
+        # the request's mask (None: its answer is not masked), for structured_chunks to stream a masked answer
+        setattr(cancel, "_strata_constraint", (sampling or {}).get(constrain.KEY))
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
         if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
@@ -7637,40 +7644,122 @@ def _with_reasoning(lps: dict, entries: list) -> dict:
     return out
 
 
-def structured_chunks(chunks, validator):
+def structured_chunks(chunks, validator, cancel=None):
+    """A JSON-format reply's chunks.  `cancel` (a streamed reply's): when its run masks the answer
+    (serve/constrain.py, cancel._strata_constraint), the answer streams as it is written (_masked_chunks).  Every
+    other reply is held so a client never receives unvalidated content (_held_chunks).  An answer cut short (finish
+    "length": the output limit, a full context, the repeat stop) is not checked: it goes out as written, with its
+    finish_reason and usage, as OpenAI returns one and as /v1/responses ends one incomplete."""
+    try:
+        if cancel is None:
+            yield from _held_chunks(chunks, validator)
+            return
+        head = []
+        for chunk in chunks:        # the role chunk, then the run's first item: the run has said by then
+            head.append(chunk)
+            if len(head) == 2:
+                break
+        spec = getattr(cancel, "_strata_constraint", None)
+        rest = itertools.chain(head, chunks)
+        yield from (_held_chunks(rest, validator) if spec is None else _masked_chunks(rest, validator, spec))
+    finally:
+        chunks.close()
+
+
+def _held_chunks(chunks, validator):
     """Buffer structured streams so a client never receives unvalidated content."""
     buffered = []
     heartbeat = time.monotonic()
-    try:
-        for chunk in chunks:
-            progress = chunk is not None and "prompt_progress" in chunk
-            if chunk is not None and not progress:
-                buffered.append(chunk)      # a progress chunk carries no content: there is nothing in it to validate
-            if chunk is None or progress or time.monotonic() - heartbeat >= 1:
-                heartbeat = time.monotonic()
-                yield chunk if progress else None
-        result = openai_collect(buffered)
-        choice = result["choices"][0]
-        content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
-        # logprobs: the entries spell what the model wrote, which this function replaces with the
-        # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
+    for chunk in chunks:
+        progress = chunk is not None and "prompt_progress" in chunk
+        if chunk is not None and not progress:
+            buffered.append(chunk)      # a progress chunk carries no content: there is nothing in it to validate
+        if chunk is None or progress or time.monotonic() - heartbeat >= 1:
+            heartbeat = time.monotonic()
+            yield chunk if progress else None
+    result = openai_collect(buffered)
+    choice = result["choices"][0]
+    if choice["finish_reason"] == "length":
+        yield from buffered             # the chunks as a reply without a format has them
+        return
+    content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
+    # logprobs: the entries spell what the model wrote, which this function replaces with the
+    # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
+    content, logprobs = _structured_logprobs(choice, content)
+    yield buffered[0]
+    piece = {"index": 0, "delta": {"content": content}, "finish_reason": None}
+    if logprobs:
+        piece["logprobs"] = dict(logprobs)
+    # the thinking, then the answer, never both in one delta: LiteLLM's Responses conversion keeps only the thinking
+    # of a delta that has both
+    reasoning = choice["message"].get("reasoning_content")
+    if reasoning:
+        thought = {"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": None}
+        if logprobs and "reasoning_content" in logprobs:
+            thought["logprobs"] = {"reasoning_content": piece["logprobs"].pop("reasoning_content")}
+        yield {**buffered[0], "choices": [thought]}
+    yield {**buffered[0], "choices": [piece]}
+    end = buffered[-1]
+    if end["choices"][0].get("logprobs"):
+        # those entries went out in the piece above (or were dropped with it): the closing
+        # chunk must not carry a second copy
+        end = {**end, "choices": [{k: v for k, v in end["choices"][0].items() if k != "logprobs"}]}
+    yield end
+
+
+def _masked_chunks(chunks, validator, spec):
+    """A streamed answer the engine masks: the thinking and the answer go out as they are written, in chunks of their
+    own, as without a format.  The answer is checked at its end; a failure is the route's error instead of the finish
+    chunk.  Content written while the mask does not hold (spec.live(): before the engine asked for it, or once it was
+    given up) is held from there on and goes out only after the whole answer is checked."""
+    sent, held, end = [], [], None                 # content sent as written; content chunks held; the finish chunk
+    heartbeat = time.monotonic()
+    for chunk in chunks:
+        if chunk is None or "prompt_progress" in chunk:
+            yield chunk
+            continue
+        choice = chunk["choices"][0]
+        if choice.get("finish_reason") is not None:
+            end = chunk
+        elif choice["delta"].get("content"):
+            if not held and spec.live():
+                sent.append(choice["delta"]["content"])
+                yield chunk
+            else:
+                held.append(chunk)
+                if time.monotonic() - heartbeat >= 1:
+                    heartbeat = time.monotonic()
+                    yield None
+        else:
+            yield chunk                            # the role chunk, the reasoning
+    if end is None:                                # the run ended without a finish: the route says why
+        return
+    if end["choices"][0]["finish_reason"] == "length":
+        yield from held                            # cut short: not checked, the rest as written
+        yield end
+        return
+    text = "".join(sent) + "".join(c["choices"][0]["delta"]["content"] for c in held)
+    content = validated_json(text, validator, end["choices"][0]["finish_reason"])
+    if not sent:                                   # none of it went out: the checked JSON in one piece, as held
+        choice = openai_collect(held + [end])["choices"][0]
         content, logprobs = _structured_logprobs(choice, content)
-        yield buffered[0]
-        delta = {"content": content}
-        if choice["message"].get("reasoning_content"):
-            delta["reasoning_content"] = choice["message"]["reasoning_content"]
-        piece = {"index": 0, "delta": delta, "finish_reason": None}
+        piece = {"index": 0, "delta": {"content": content}, "finish_reason": None}
         if logprobs:
             piece["logprobs"] = logprobs
-        yield {**buffered[0], "choices": [piece]}
-        end = buffered[-1]
-        if end["choices"][0].get("logprobs"):
-            # those entries went out in the piece above (or were dropped with it): the closing
-            # chunk must not carry a second copy
-            end = {**end, "choices": [{k: v for k, v in end["choices"][0].items() if k != "logprobs"}]}
-        yield end
-    finally:
-        chunks.close()
+        yield {**held[0], "choices": [piece]}
+    elif _same_json(text, content):                # what went out stays: the rest must complete it as written
+        yield from held
+    else:
+        # repair_latex_escapes doubled backslashes in the rest: it goes out repaired, after the start as it was sent
+        done = "".join(sent)
+        fixed = repair_latex_escapes(text) if getattr(validator, "repair_escapes", False) else ""
+        if not held or not fixed.startswith(done) or not _same_json(fixed, content):
+            raise StructuredOutputError("model did not return valid JSON: the rest of the answer does not complete "
+                                        "the JSON already sent")
+        yield {**held[0], "choices": [{"index": 0, "delta": {"content": fixed[len(done):]}, "finish_reason": None}]}
+    if end["choices"][0].get("logprobs"):
+        end = {**end, "choices": [{k: v for k, v in end["choices"][0].items() if k != "logprobs"}]}
+    yield end
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
@@ -8984,8 +9073,8 @@ def make_handler(svc: Service):
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-            if validator is not None:
-                chunks = structured_chunks(chunks, validator)
+            if validator is not None:                    # (not streamed: held, its content the checked JSON)
+                chunks = structured_chunks(chunks, validator, cancel if req.get("stream") else None)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
