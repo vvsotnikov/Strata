@@ -501,6 +501,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
 | `parallel` | `1` | Up to N requests decoded together in batch slots ([BATCHING.md](BATCHING.md)). |
 | `api_monitor` | off | Records requests for `/api-monitor`. |
+| `public_errors` | off | `true` (or `--public-errors`) formats 400/403/413 client refusals as clean OpenAI error messages (`max_tokens can be at most N for this input.`, `The input is longer than the model's context allows.`, `The request could not be read: check its messages and tools.`), omitting local CLI flags, config filenames, environment variables and Python exception reprs. |
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |

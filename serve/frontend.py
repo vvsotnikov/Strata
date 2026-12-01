@@ -31,6 +31,15 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 LOGGER = logging.getLogger(__name__)
 
 
+class ClientError(ValueError):
+    """A 400 error that keeps Strata's local CLI hint in ``str(e)`` while carrying a clean ``public`` sentence (without
+    config filenames, CLI flags, env vars, or Python exception reprs) for ``Service.public_errors``."""
+
+    def __init__(self, text: str, *, public: str):
+        super().__init__(text)
+        self.public = public
+
+
 # ------------------------------------------------------------------------------------------------ template
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
@@ -529,8 +538,8 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
         if schema is not None and not isinstance(schema, dict):
             # it reached parse_tool_call and the stream parser as the tool's schema, whose .get("properties") raised
             # AttributeError in the request thread - after the 200 and whatever the model had said before the call
-            raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
-                             f"parameters), not {type(schema).__name__}")
+            base = f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its parameters)'
+            raise ClientError(f"{base}, not {type(schema).__name__}", public=base)
     return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
