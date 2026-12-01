@@ -18,6 +18,8 @@ import struct
 import tempfile
 from pathlib import Path
 
+from serve.frontend import ClientError
+
 #: The picture formats Pillow is allowed to open (docs/DETAILS.md: JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF; a phone's MPO file
 #: is opened by the JPEG entry).  Pillow picks the decoder from the file's first bytes, never from its name or the client's
 #: Content-Type, so without this list a crafted JPEG 2000 (GHSA-78g4-xqwv-q3g8: OpenJPEG heap overflow in Pillow
@@ -143,13 +145,14 @@ class DsPictures:
         try:
             from PIL import Image, ImageOps
         except ImportError:
-            raise ValueError("DeepSeek reads pictures with Pillow, which is not installed here (python -m pip install pillow)") from None
+            raise ClientError("DeepSeek reads pictures with Pillow, which is not installed here (python -m pip install pillow)",
+                              public="this image format is not supported") from None
         try:
             im = Image.open(io.BytesIO(data), formats=PICTURE_FORMATS)
             im.load()
             im = ImageOps.exif_transpose(im)
         except Exception as e:  # noqa: BLE001 - any decoder failure is the picture's
-            raise ValueError(f"the image could not be read ({e})") from None
+            raise ClientError(f"the image could not be read ({e})", public="the image could not be read") from None
         if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             im = im.convert("RGBA")
             bg = Image.new("RGB", im.size, (255, 255, 255))

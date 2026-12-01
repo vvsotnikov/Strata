@@ -5,6 +5,8 @@ import re
 import threading
 from collections import OrderedDict
 
+from serve.frontend import ClientError
+
 
 def _normalize(value, vocab_size=None):
     if value is None:
@@ -107,7 +109,9 @@ def validate_request(req, engine, vocab_size):
     normalized = normalize(req.get("logit_bias"), vocab_size)
     if normalized:
         if getattr(engine, "split_engine", False):
-            raise ValueError("logit_bias: not supported by the all-cards split engine; start with --split-engine off")
+            raise ClientError("logit_bias: not supported by the all-cards split engine; start with --split-engine off",
+                              public="logit_bias: this engine does not support token biases")
         if getattr(engine, "info", {}).get("logit_bias") != 1:
-            raise ValueError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build")
+            raise ClientError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build",
+                              public="logit_bias: this engine does not support token biases")
     return normalized

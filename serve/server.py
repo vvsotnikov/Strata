@@ -61,7 +61,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
+from serve.frontend import (THINK_END, ChatTemplate, ClientError, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -3627,7 +3627,8 @@ class Vision:
             try:
                 return base64.b64decode(source.split(",", 1)[1])
             except (IndexError, ValueError) as e:                # no comma, or not base64
-                raise ValueError(f"the image's data: URL could not be read ({e})") from None
+                raise ClientError(f"the image's data: URL could not be read ({e})",
+                                  public="the image's data: URL could not be read") from None
         if source.startswith(("http://", "https://")):
             return Vision.download(source)
         path = source[7:] if source.startswith("file://") else source
@@ -3635,14 +3636,17 @@ class Vision:
         # a drive, is a client's spelling of file:///C:/x.png)
         host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
         if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
-            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
-                             "file://host/...) are not read")
+            raise ClientError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
+                              "file://host/...) are not read",
+                              public="an image must be a data: URL or an http(s) URL")
         if path and os.path.isfile(path):
             try:
                 return Path(path).read_bytes()
             except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+                raise ClientError(f"the image could not be read from {path} ({e})",
+                                  public="the image could not be read") from None
+        raise ClientError("an image must be a data: URL, an http(s) URL or a local file path",
+                          public="an image must be a data: URL or an http(s) URL")
 
     @staticmethod
     def download(url: str) -> bytes:
@@ -3656,7 +3660,8 @@ class Vision:
                     raise ValueError(too_big)
                 data = r.read(IMAGE_URL_MAX + 1)
         except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
+            raise ClientError(f"the image URL could not be read: {e}",
+                              public="the image URL could not be read") from None
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data
@@ -3685,15 +3690,16 @@ class Vision:
             import io
             from PIL import Image
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
-                             "GIF work without it") from None
+            raise ClientError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+                              "GIF work without it",
+                              public="this image format is not supported") from None
         try:
             im = Image.open(io.BytesIO(data), formats=PICTURE_FORMATS)
             im.load()
             from PIL import ImageOps
             im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied (#1229)
         except Exception as e:
-            raise ValueError(f"the image could not be read ({e})") from None
+            raise ClientError(f"the image could not be read ({e})", public="the image could not be read") from None
         if im.mode in ("RGBA", "LA", "P") and "transparency" in im.info or im.mode in ("RGBA", "LA"):
             im = im.convert("RGBA")
             bg = Image.new("RGB", im.size, (255, 255, 255))   # transparent areas become white, not black
@@ -3741,8 +3747,9 @@ class Vision:
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
             if not line.startswith("OK"):
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
+                raise ClientError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                     "the vision encoder stopped"),
+                                  public="the image could not be read")
             self.cache[key] = (out, int(line.split()[1]))
             self.warn_if_over_limit(self.cache[key][1])
             held = {str(p) for p in keep} | {str(out)}
@@ -4864,7 +4871,8 @@ def refuse_for_split(engine, req: dict) -> None:
     if not getattr(engine, "split_engine", False):
         return
     if top_logprobs(req) is not None:
-        raise ValueError("logprobs: not supported by the all-cards split engine; start with --split-engine off")
+        raise ClientError("logprobs: not supported by the all-cards split engine; start with --split-engine off",
+                          public="logprobs is not supported by this engine")
 
 
 def top_logprobs(req: dict):
@@ -5102,6 +5110,7 @@ class Service:
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
+        self.public_errors = False                        # "public_errors": true (--public-errors): OpenAI-style client refusals without CLI flags, config names or Python reprs
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
@@ -6184,10 +6193,12 @@ class Service:
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 if self.family == "deepseek41":
-                    raise ValueError("this server was started without pictures for DeepSeek (--vision off, or a pack made without the "
-                                     "picture reader): run strata launch again without --vision off to read images")
-                raise ValueError("this server was started without the vision encoder (run setup again and choose "
-                                 "'vision'), so it cannot read images")
+                    raise ClientError("this server was started without pictures for DeepSeek (--vision off, or a pack made without the "
+                                      "picture reader): run strata launch again without --vision off to read images",
+                                      public="this model does not accept images")
+                raise ClientError("this server was started without the vision encoder (run setup again and choose "
+                                  "'vision'), so it cannot read images",
+                                  public="this model does not accept images")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -7793,6 +7804,28 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+INPUT_TOO_LONG_PUBLIC = "The input is longer than the model's context allows."
+UNREADABLE_PUBLIC = "The request could not be read: check its messages and tools."
+
+
+def public_value_error(err: ValueError, path: str) -> tuple[str, str | None, str | None]:
+    """(message, param, code) for ``err`` when ``Service.public_errors`` is on."""
+    if isinstance(err, ContextOverflow):
+        margin = getattr(err, "margin", CTX_SLACK)
+        room = err.context - margin - err.prompt
+        if err.max_new is None or room < 1:
+            return INPUT_TOO_LONG_PUBLIC, "input" if path == "/v1/responses" else None, "context_length_exceeded"
+        param = "max_output_tokens" if path == "/v1/responses" else "max_tokens"
+        return f"{param} can be at most {room} for this input.", param, None
+    public = getattr(err, "public", None)
+    if public is not None:
+        return public, None, None
+    text = str(err)
+    if path == "/v1/messages" and text.startswith(("prompt is too long: ", "input length and `max_tokens` exceed context limit: ")):
+        return text.split("; ", 1)[0], None, None
+    return text, None, None
+
+
 class BadBody(Exception):
     """A request body that cannot be read (a malformed or oversized chunked body): the status and the sentence."""
 
@@ -7885,8 +7918,8 @@ def make_handler(svc: Service):
                 raise BadBody(400, "invalid Content-Length")
             if length > limit:
                 self.close_connection = True               # the body is not read: the connection ends with the answer
-                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(STRATA_MAX_BODY_MIB raises the limit)")
+                hint = "" if svc.public_errors else " (STRATA_MAX_BODY_MIB raises the limit)"
+                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB{hint}")
             return self.rfile.read(length)
 
         def _drain_body(self):
@@ -7934,11 +7967,12 @@ def make_handler(svc: Service):
             print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
                   f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
-            self._json(403, {"error": {"type": "forbidden", "message":
-                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Strata under this "
-                             f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
-                             f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
-                             f"turns this check off"}})
+            host_msg = (f"Host {host!r} is not allowed" if svc.public_errors else
+                        f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Strata under this "
+                        f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
+                        f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
+                        f"turns this check off")
+            self._json(403, {"error": {"type": "forbidden", "message": host_msg}})
             return False
 
         def _foreign_page(self) -> bool:
@@ -7952,10 +7986,11 @@ def make_handler(svc: Service):
                                   [*svc.trusted_origins, *svc.cors_origins]):
                 print(f"[strata] refused an API request from the web page {origin!r} (no API key; add its host to "
                       f"\"allowed_hosts\" or its origin to \"cors_origins\" in the config)", flush=True)
-                self._json(403, {"error": {"type": "forbidden", "message":
-                                 f"web pages of {origin} may not use this server without an API key; set \"api_key\", "
-                                 f"or add the page's host to \"allowed_hosts\" (or its origin to \"cors_origins\") "
-                                 f"in the config"}})
+                origin_msg = (f"web pages of {origin} may not use this server without an API key" if svc.public_errors else
+                              f"web pages of {origin} may not use this server without an API key; set \"api_key\", "
+                              f"or add the page's host to \"allowed_hosts\" (or its origin to \"cors_origins\") "
+                              f"in the config")
+                self._json(403, {"error": {"type": "forbidden", "message": origin_msg}})
                 return True
             if not self.headers.get("Content-Type", "").startswith("application/json"):
                 self._json(415, {"error": {"message": "send application/json"}})
@@ -8606,7 +8641,18 @@ def make_handler(svc: Service):
                            else {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
                 print(f"[strata] 400 invalid request: {e}", flush=True)
-                if path == "/v1/responses":
+                if svc.public_errors:
+                    msg, param, code = public_value_error(e, path)
+                    if path == "/v1/responses":
+                        self._json(400, responses_error_body(msg, param=param, code=code))
+                    else:
+                        err_obj = {"type": "invalid_request_error", "message": msg}
+                        if param is not None:
+                            err_obj["param"] = param
+                        if code is not None:
+                            err_obj["code"] = code
+                        self._json(400, {"error": err_obj})
+                elif path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
@@ -8633,9 +8679,9 @@ def make_handler(svc: Service):
                 import traceback
                 print(f"[strata] 400 malformed request ({type(e).__name__}: {e}):\n" + traceback.format_exc(),
                       flush=True)
-                body = {"error": {"type": "invalid_request_error",
-                                  "message": f"the request is malformed ({type(e).__name__}: {e})"}}
-                self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
+                msg = UNREADABLE_PUBLIC if svc.public_errors else f"the request is malformed ({type(e).__name__}: {e})"
+                body = {"error": {"type": "invalid_request_error", "message": msg}}
+                self._json(400, responses_error_body(msg) if path == "/v1/responses" else body)
             except EngineDied as e:                          # before the answer started (not streamed)
                 self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
             except EngineStuck as e:                         # an unload or restart that could not end the engine
@@ -8818,9 +8864,10 @@ def make_handler(svc: Service):
             client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
                                               for src in images_of(messages)):
-                raise ValueError("a web page of another origin cannot have a file on this computer read as an "
-                                 "image: send it as a data: URL (or add the page's origin to the config's "
-                                 "trusted_origins)")
+                raise ClientError("a web page of another origin cannot have a file on this computer read as an "
+                                  "image: send it as a data: URL (or add the page's origin to the config's "
+                                  "trusted_origins)",
+                                  public="an image must be a data: URL or an http(s) URL")
 
         def _settings(self):
             # They change what every client gets, so only the app's own page may set them
@@ -8912,7 +8959,8 @@ def make_handler(svc: Service):
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
-                raise ValueError("structured response_format with tools/MCP is not supported")
+                raise ClientError("structured response_format with tools/MCP is not supported",
+                                  public="structured response_format with tools is not supported")
             return req, messages, tools, kw, force, validator
 
         def _openai_count(self, req):
@@ -8945,8 +8993,9 @@ def make_handler(svc: Service):
                 # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
                 # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
                 # only, which a client cannot tell from the model's own answer, so the longer one is refused.
-                raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
-                                 'run the server without "--parallel" for longer replies')
+                raise ClientError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
+                                  'run the server without "--parallel" for longer replies',
+                                  public="logprobs is available only for max_tokens 1")
             n_vocab = len(getattr(svc.tok, "tokens", ())) or None
             if top_logprobs(req) is not None and n_vocab:
                 # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
@@ -8966,7 +9015,8 @@ def make_handler(svc: Service):
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             if force and use_mcp:
-                raise ValueError("a forced tool_choice with MCP tools is not supported")
+                raise ClientError("a forced tool_choice with MCP tools is not supported",
+                                  public="a forced tool_choice with server tools is not supported")
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
@@ -9133,11 +9183,13 @@ def make_handler(svc: Service):
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
-                raise ResponsesError(str(e), "input") from None
+                msg = public_value_error(e, "/v1/responses")[0] if svc.public_errors else str(e)
+                raise ResponsesError(msg, "input") from None
             try:
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
             except ValueError as e:
-                raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+                msg = public_value_error(e, "/v1/responses")[0] if svc.public_errors else str(e)
+                raise ResponsesError(msg.replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
@@ -9174,6 +9226,9 @@ def make_handler(svc: Service):
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, an image without vision
+                if svc.public_errors:
+                    msg, param, code = public_value_error(e, "/v1/responses")
+                    raise ResponsesError(msg, param or "input", code) from None
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
             if svc.codex_compaction_cache:
@@ -10299,6 +10354,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
+    ap.add_argument("--public-errors", action="store_true",
+                    help="format client error responses (400/403/413) for untrusted API callers, omitting local CLI "
+                         "flags, config filenames, environment variables and Python exception reprs (also "
+                         "\"public_errors\": true in the config)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10608,6 +10667,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   "Chat settings shared with other apps, can set its own)", flush=True)
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
+    if cfg.get("public_errors") is not None and not isinstance(cfg["public_errors"], bool):
+        raise SystemExit(f"[strata] config \"public_errors\" must be true or false, not {cfg['public_errors']!r}")
+    svc.public_errors = bool(a.public_errors or cfg.get("public_errors") is True)
     try:
         svc.set_aliases(cfg.get("aliases"))             # #297: other names the model answers to
     except ValueError as e:
