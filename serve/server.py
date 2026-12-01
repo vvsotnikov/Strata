@@ -11,9 +11,9 @@ text engine uses (serve/images.py).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
 ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
-data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
-embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
-converted to PNG first with Pillow.
+data; http(s) URLs with "image_urls": true, local file paths with "image_files": true in the config) go through
+`strata-vision` (the model's mmproj file) and reach the engine as embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in;
+WebP, TIFF, AVIF, ... (agents like omp send WebP) are converted to PNG first with Pillow.
 A request whose prompt alone does not fit the engine's context is REJECTED with 400, never truncated.  When the prompt
 fits but prompt plus max tokens does not (Claude Code asks for 32000, the Harness for 16384), max tokens is shortened to
 the room left (less the engine's margin: CTX_SLACK, 0 for the DeepSeek engine) and the thinking budget follows it;
@@ -50,6 +50,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from http.client import HTTPException
@@ -3437,6 +3438,15 @@ def vision_start_error(line: str, log=None, code: int | None = None, waited: flo
     return msg
 
 
+class HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """An image URL's redirects are followed only to http(s) addresses (urllib's own handler also follows ftp://)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme.lower() not in ("http", "https"):
+            raise urllib.error.HTTPError(newurl, code, "a redirect to an address that is not http(s)", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
@@ -3651,12 +3661,18 @@ class Vision:
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
+    def urlopen(request, timeout):
+        """urllib's urlopen with redirects followed only to http(s) addresses (named so the serving side's
+        network-call check still finds it)."""
+        return urllib.request.build_opener(HttpOnlyRedirects).open(request, timeout=timeout)
+
+    @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with Vision.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
@@ -5085,6 +5101,10 @@ class Service:
         self.admission_changed = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
+        # An image a request names by file path is read from this machine's disk, and one named by http(s) URL is fetched
+        # from inside its network: both off unless the config turns them on ("image_files", "image_urls"). data: always works.
+        self.image_files = False
+        self.image_urls = False
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
@@ -6112,6 +6132,19 @@ class Service:
         finally:
             self.fifo.release()
 
+    def image_source_allowed(self, src: str) -> bool:
+        """A data: image always; a file path or an http(s) URL only when the config turns that kind of source on."""
+        if src.startswith("data:"):
+            return True
+        return self.image_urls if src.startswith(("http://", "https://")) else self.image_files
+
+    def image_refusal(self) -> str:
+        """The one error for every image source this server does not take: it depends only on the config, never on the
+        source, so it says nothing about whether a file or an address exists."""
+        kinds = ["a data: URL (the picture's bytes in base64)"] + (["a local file path"] if self.image_files else []) + \
+            (["an http(s) URL"] if self.image_urls else [])
+        return f"an image must be {' or '.join(kinds)} on this server"
+
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -6132,6 +6165,8 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
+                        if not self.image_source_allowed(src):
+                            raise ValueError(self.image_refusal())
                         if self.offline and src.startswith(("http://", "https://")):
                             raise ValueError("offline mode cannot download an image URL")
                         if src.startswith(("http://", "https://")):
@@ -6169,12 +6204,17 @@ class Service:
                     # every later turn; keep the other text and replace only the unavailable picture.
                     media_dir = self.mcp.media_dir if self.mcp is not None else None
                     image = Path(media_dir) / name if media_dir is not None else None
-                    if image is None or not image.is_file():
+                    try:                          # the server's own cached file goes on as data: no path reaches the reader
+                        data = image.read_bytes() if image is not None and image.is_file() else None
+                    except OSError:
+                        data = None
+                    if data is None:
                         why = "tool image cache is disabled" if image is None else "cached tool image is no longer available"
                         part.clear()
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
-                        part["source"] = str(image)
+                        mime = {"jpg": "jpeg"}.get(image.suffix[1:], image.suffix[1:])
+                        part["source"] = f"data:image/{mime};base64,{base64.b64encode(data).decode()}"
         scope = cache_scope(req)                         # a bad value is a 400 before anything is read or kept
         if scope and self.family != "deepseek41":
             raise ValueError(f"{CACHE_SCOPE_KEY}: only the DeepSeek engine keeps its caches apart by scope")
@@ -6182,6 +6222,8 @@ class Service:
         if off and self.family != "deepseek41":
             raise ValueError(f"{CACHE_RETENTION_KEY}: only the DeepSeek engine can keep nothing of a request")
         fetched = self._note_unreadable_tool_images(messages, cancel)
+        if not all(self.image_source_allowed(src) for src in images_of(messages)):
+            raise ValueError(self.image_refusal())
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, scope=scope, keep=not off)
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -10657,6 +10699,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc.vision = _dsp
             print("[strata] pictures: on (DeepSeek-V4.1 reads them with the engine's own vision tower; --vision off turns them off)", flush=True)
     svc.offline = a.offline
+    svc.image_files = cfg.get("image_files") is True
+    svc.image_urls = cfg.get("image_urls") is True
+    if svc.image_files or svc.image_urls:
+        on = [w for w, k in (("local files are read from this machine's disk", svc.image_files),
+                             ("http(s) URLs are fetched from this machine's network", svc.image_urls)) if k]
+        print(f"[strata] images: {' and '.join(on)} (image_files / image_urls in the config)", flush=True)
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)

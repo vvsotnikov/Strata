@@ -585,6 +585,7 @@ class ContractTests(unittest.TestCase):
         svc = Service(MockEngine(tok, "ok"), tok,
                       ChatTemplate(Path(__file__).resolve().parents[2] / "serve/chat_template.jinja"))
         svc.offline = True
+        svc.image_urls = True                       # (URLs allowed: offline mode still refuses them before a fetch)
         messages = [{"role": "user", "content": [{"type": "image", "source": "https://example.com/p.png"}]}]
         with self.assertRaisesRegex(ValueError, "offline mode cannot download"):
             svc.prepare(messages, [], {})

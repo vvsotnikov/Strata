@@ -621,7 +621,7 @@ class McpHub:
                                  f"{cap:,} are shown]")
         if ok and out.get("images"):
             out["model_content"] = [{"type": "text", "text": text.replace(": not shown to the model]", ": image attached]")}] + [
-                {"type": "image", "source": str(Path(self.media_dir) / im["url"].split("/")[-1])}
+                {"type": "image", "source": "strata-tool-media:" + im["url"].split("/")[-1]}   # (prepare reads the cache, as data:)
                 for im in out["images"]]
         out.update(ok=ok, text=text, chars=full, truncated=cap > 0 and full > cap,
                    ms=int((time.monotonic() - t0) * 1000))

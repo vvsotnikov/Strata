@@ -32,6 +32,47 @@ class Configuration(unittest.TestCase):
             self.assertEqual(len(result['images']), 1)
             self.assertEqual(result['model_content'][1]['type'], 'image')
 
+    def test_a_tool_picture_reaches_the_encoder_through_the_real_prepare(self):
+        # The tool loop adds model_content as a tool message; with the default config (no image files or URLs) the
+        # picture must still reach the encoder, as data, and no note may take its place.
+        hub = hub_from_config({'mcp_servers': {'fake': {'command': 'unused'}}, 'mcp': {'image_results': True}})
+        server = hub.servers['fake']
+        server.status = 'ready'
+        server.tools = [{'name': 'image', 'inputSchema': {}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            hub.media_dir = Path(tmp)
+            with patch.object(server, 'call', return_value={'content': [image()]}):
+                result = hub.call('fake__image', {})
+            name = result['images'][0]['url'].split('/')[-1]
+            self.assertEqual(result['model_content'][1]['source'], 'strata-tool-media:' + name)
+            rows, seen = Path(tmp) / 'img.sve', []
+            rows.write_bytes(b'rows')
+
+            class Vision:
+                dir = Path(tmp)
+
+                def encode(self, value):
+                    seen.append(value)
+                    return rows, 3
+            tok = ByteTokenizer()
+            svc = Service(ScriptedEngine(tok, ['OK']), tok, ChatTemplate(Path(__file__).parent / 'chat_template.jinja'),
+                          vision=Vision())
+            svc.mcp = hub
+            self.assertFalse(svc.image_files or svc.image_urls)
+            messages = [{'role': 'user', 'content': 'make a picture'},
+                        {'role': 'assistant', 'content': '', 'tool_calls': [{'function': {'name': 'fake__image', 'arguments': {}}}]},
+                        {'role': 'tool', 'content': result['model_content']}]
+            try:
+                ids, _, _ = svc.prepare(messages, None, {}, 16)
+                data = base64.b64encode((Path(tmp) / name).read_bytes()).decode()
+                # (a tool's picture is checked first, then encoded for the prompt: the same data both times)
+                self.assertEqual(set(seen), {f"data:image/{name.rsplit('.', 1)[1].replace('jpg', 'jpeg')};base64,{data}"})
+                self.assertNotIn('[image omitted', tok.decode(ids))
+                self.assertEqual(ids.count(tok.encode('<|image_pad|>', parse_special=True)[0]), 3)
+            finally:
+                if svc.embeddings.path:
+                    Path(svc.embeddings.path).unlink(missing_ok=True)
+
     def test_disabled_and_omitted_switch_stay_off(self):
         for settings in ({}, {'image_results': False}):
             with self.subTest(settings=settings):
@@ -157,12 +198,16 @@ class HistoryReferences(unittest.TestCase):
             with patch.object(svc, '_note_unreadable_tool_images', return_value={}):
                 with self.assertRaisesRegex(ValueError, 'without the vision encoder'):
                     svc.prepare(message, [], {}, 16)
-            self.assertEqual(images_of(message), [str(Path(tmp) / name)])
+            # the server's own cached file goes on as its bytes, never as a path a reader would open
+            data = base64.b64encode((Path(tmp) / name).read_bytes()).decode()
+            self.assertEqual(images_of(message), [f"data:image/{name.rsplit('.', 1)[1].replace('jpg', 'jpeg')};base64,{data}"])
 
     def test_mixed_missing_and_valid_pictures_keeps_valid_vision(self):
         with tempfile.TemporaryDirectory() as tmp:
             media = cache_images({'content': [image()]}, tmp)[0]
-            source = str(Path(tmp) / media['url'].split('/')[-1])
+            name = media['url'].split('/')[-1]
+            source = (f"data:image/{name.rsplit('.', 1)[1].replace('jpg', 'jpeg')};base64,"
+                      f"{base64.b64encode((Path(tmp) / name).read_bytes()).decode()}")
             rows = Path(tmp) / 'img.sve'
             rows.write_bytes(b'rows')
             class Vision:
@@ -268,7 +313,7 @@ class ImageLoop(unittest.TestCase):
             self.hub.settings['image_results'] = True
             self.hub.media_dir = Path(tmp)
             im = cache_images({'content': [image()]}, tmp)
-            source = str(Path(tmp) / im[0]['url'].split('/')[-1])
+            source = 'strata-tool-media:' + im[0]['url'].split('/')[-1]
             self.start(call_script('fake__echo', text='picture'), '</think>\n\nImage received.')
             self.svc.vision = object()
             native = self.svc.prepare
